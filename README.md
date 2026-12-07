@@ -2,7 +2,7 @@
 
 > Real-time hardware monitoring dashboard for Windows, macOS, and Linux — 30 FPS, Light/Dark mode, system tray, cross-platform autostart, and a freely customisable tile layout.
 
-![Version](https://img.shields.io/badge/version-2.8.0-00ff88?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.8.1-00ff88?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -72,6 +72,8 @@ Click **✏ Edit Layout** to rearrange tiles:
 | Hide / restore tile | Click **×** on a tile / use **＋ Add Tile** |
 | Tile colour | Right-click any tile in edit mode (spectrum, RGB, HEX, or reset) |
 | Row height / reset | **‹ / ›** adjusts minimum row height; **↺ Reset** restores defaults |
+
+The **Classic (3s) / Log (Session)** dropdown in the header (also available under **⚙ Optionen → Graph-Ansicht**) switches all tiles and CPU core graphs instantaneously between the classic 3-second 30 FPS rolling view and the full-session **logarithmic peak-preserving** view (plus `30s`, `120s`, and `5m` peak-preserving windows). Because the multi-tier log history records continuously in the background from startup, switching to **Log (Session)** immediately reveals the entire session history, peak veil, 0–6 s live-detail knee marker, and exact average/peak hover tooltips.
 
 The **Darkmode / Lightmode** dropdown in the header switches themes immediately. Clicking a section header collapses or expands that section.
 
@@ -145,6 +147,11 @@ Core algorithmic and transactional logic — tile layout & migration, standalone
 End-user packages and `requirements.txt` do not depend on Lean 4. See [`formal/README.md`](formal/README.md) for local build instructions and Trusted Computing Base (TCB) boundaries.
 
 ## 📋 Changelog
+
+### v2.8.1
+
+- **Classic ↔ Log View Switcher (`time_window`)** — added a header view selector (`Classic (3s)`, `Log (Session)`, plus `30s (Peak)`, `120s (Peak)`, `5m (Peak)`) and matching **Optionen → Graph-Ansicht** setting persisted to `~/.tricorder_layout.json` (schema-compatible with RustyTrace's integrated Tricorder)
+- **Peak-Preserving Cascading Logarithmic History (`_LogTimeSeries`)** — records continuous multi-tier `(min, weighted avg, max)` history in the background across every global tile and CPU thread from launch, so switching to **Log (Session)** instantaneously displays the full session with anti-aliased projection, translucent peak veil, 0–6 s live-detail knee divider, overlap-free time-axis footer, top-left `Pk` badge, live `LOG · <span_lbl>` header pill, and exact `Ø / Peak` hover crosshair tooltips across Dark and Light modes
 
 ### v2.8.0
 

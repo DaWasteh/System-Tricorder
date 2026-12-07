@@ -104,11 +104,12 @@ from PyQt6.QtWidgets import (                                       # type: igno
     QColorDialog, QMenu, QSystemTrayIcon, QSpinBox, QToolTip,
 )
 from PyQt6.QtCore  import (  # type: ignore
-    Qt, QEvent, QTimer, pyqtSignal, QThread, QMimeData, QPoint, QSize, QByteArray,
+    Qt, QEvent, QTimer, pyqtSignal, QThread, QMimeData, QPoint, QPointF, QRectF,
+    QSize, QByteArray,
 )
 from PyQt6.QtGui   import (                                         # type: ignore
     QColor, QPainter, QPainterPath, QPen, QBrush, QDrag, QPixmap, QIcon,
-    QAction,
+    QAction, QFont, QFontMetrics, QPolygonF,
 )
 
 # ── Logging ────────────────────────────────────────────────────────────────────
@@ -142,7 +143,7 @@ except ImportError:
 # ── Layout / window config ────────────────────────────────────────────────────
 CONFIG_FILE = Path.home() / ".tricorder_layout.json"
 CONFIG_VERSION = "1.0"
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.8.1"
 GITHUB_REPO = "DaWasteh/System-Tricorder"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}.git"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -204,14 +205,68 @@ _THEME_PAINT_COLORS = {
         "graph_grid": "#282834",
         "drop_border": "#2a3a2a",
         "drop_text": "#2a4a2a",
+        "axis_footer_bg": "#08080f",
+        "axis_text": "#8590a0",
+        "hist_shade": "#040812",
+        "chip_bg": "#14141d",
+        "chip_text": "#b6c0cc",
     },
     "light": {
         "graph_bg": "#f7f9fc",
         "graph_grid": "#d9e0e8",
         "drop_border": "#b8c5bd",
         "drop_text": "#71877a",
+        "axis_footer_bg": "#edf1f6",
+        "axis_text": "#4c5866",
+        "hist_shade": "#0f2040",
+        "chip_bg": "#f0f4f8",
+        "chip_text": "#344050",
     },
 }
+
+# Active graph time-window / view mode ("3s" classic live 30 FPS vs "log" session view,
+# plus peak-preserving linear windows compatible with RustyTrace's ~/.tricorder_layout.json).
+_TIME_WINDOWS = ("3s", "log", "30s", "120s", "5m")
+_TIME_WINDOW_LABELS = {
+    "3s": "Classic (3s)",
+    "log": "Log (Session)",
+    "30s": "30s (Peak)",
+    "120s": "120s (Peak)",
+    "5m": "5m (Peak)",
+}
+_TIME_WINDOW_SECONDS = {
+    "3s": 3.0,
+    "30s": 30.0,
+    "120s": 120.0,
+    "5m": 300.0,
+    "log": 30.0,
+}
+_TRICORDER_LOG_MIN_SPAN_SECS = 15.0
+_TRICORDER_LOG_KNEE_SECS = 6.0
+_ACTIVE_TIME_WINDOW = "3s"
+_CURRENT_FRAME_TS_MS: Optional[int] = None
+
+
+def _normalise_time_window(value: Any) -> str:
+    """Normalise a graph view/time-window config value to a valid canonical key."""
+    if not isinstance(value, str):
+        return "3s"
+    raw = value.strip().lower()
+    if raw in ("log", "log_all", "logarithmic", "tmog", "all"):
+        return "log"
+    if raw in ("30s", "medium30s", "medium"):
+        return "30s"
+    if raw in ("120s", "2m", "long120s", "long"):
+        return "120s"
+    if raw in ("5m", "300s", "extended5m", "extended"):
+        return "5m"
+    return "3s"
+
+
+def _set_active_time_window(window: str) -> str:
+    global _ACTIVE_TIME_WINDOW
+    _ACTIVE_TIME_WINDOW = _normalise_time_window(window)
+    return _ACTIVE_TIME_WINDOW
 
 
 def _normalise_theme(value: Any) -> str:
@@ -3824,10 +3879,519 @@ def _set_responsive_label_width(label: QLabel, maximum: int) -> None:
     label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
 
+# ── Multi-Tier Peak-Preserving Logarithmic History (parity with RustyTrace) ───
+
+_MAX_LOG_TIERS = 15  # 2^15 = 32768x compression -> >19h @ 30Hz in bounded memory
+
+
+def _log_age_to_u(age_secs: float, span_secs: float, knee_secs: float) -> float:
+    """Map sample age (0=now, span=oldest) to normalized X in [0.0, 1.0] (1.0=right)."""
+    span = max(span_secs, 1.0)
+    knee = max(knee_secs, 0.5)
+    age = min(max(age_secs, 0.0), span)
+    denom = math.log(1.0 + span / knee)
+    if denom <= 1e-6:
+        return 1.0
+    u = 1.0 - math.log(1.0 + age / knee) / denom
+    return min(max(u, 0.0), 1.0)
+
+
+def _u_to_log_age(u: float, span_secs: float, knee_secs: float) -> float:
+    """Inverse of ``_log_age_to_u``: map X in [0.0, 1.0] back to age in seconds."""
+    span = max(span_secs, 1.0)
+    knee = max(knee_secs, 0.5)
+    uc = min(max(u, 0.0), 1.0)
+    denom = math.log(1.0 + span / knee)
+    age = knee * (math.exp((1.0 - uc) * denom) - 1.0)
+    return min(max(age, 0.0), span)
+
+
+def _format_age_short(age_secs: float) -> str:
+    """Compact relative age label (``jetzt``, ``-5s``, ``-2m15s``, ``-1h``)."""
+    a = max(age_secs, 0.0)
+    if a < 0.05:
+        return "jetzt"
+    if a < 10.0:
+        r = round(a)
+        if abs(a - r) < 0.08:
+            return f"-{int(r)}s"
+        return f"-{a:.1f}s"
+    if a < 60.0:
+        return f"-{int(round(a))}s"
+    if a < 3600.0:
+        total = int(round(a))
+        m, s = divmod(total, 60)
+        if s == 0 or m >= 10:
+            return f"-{m}m"
+        return f"-{m}m{s:02d}s"
+    total = int(round(a))
+    h = total // 3600
+    m = (total % 3600) // 60
+    if m == 0 or h >= 12:
+        return f"-{h}h"
+    return f"-{h}h{m:02d}m"
+
+
+def _format_span_label(span_secs: float) -> str:
+    """Concise session span string (``24s``, ``2m 15s``, ``1h 05m``)."""
+    s = max(0, int(round(span_secs)))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, rem = divmod(s, 60)
+        return f"{m}m" if rem == 0 else f"{m}m {rem:02d}s"
+    h = s // 3600
+    m = (s % 3600) // 60
+    return f"{h}h" if m == 0 else f"{h}h {m:02d}m"
+
+
+_LOG_TICK_CANDIDATES = (
+    1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0,
+    3600.0, 7200.0, 14400.0, 28800.0, 43200.0, 86400.0, 172800.0,
+)
+
+
+def _pick_time_ticks(
+    is_log: bool,
+    display_span_secs: float,
+    knee_secs: float,
+    plot_width_px: float,
+    min_gap_px: float,
+) -> List[Tuple[float, str]]:
+    """Choose clean, non-overlapping vertical grid ticks ``(u, label)``."""
+    span = max(display_span_secs, 1.0)
+    w = max(plot_width_px, 40.0)
+    gap = max(min_gap_px, 28.0)
+    ticks: List[Tuple[float, str]] = []
+    if is_log:
+        ticks.append((1.0, "jetzt"))
+        last_x = w
+        for age in _LOG_TICK_CANDIDATES:
+            if age >= span * 0.96:
+                break
+            u = _log_age_to_u(age, span, knee_secs)
+            x = u * w
+            if (last_x - x) >= gap and x >= gap * 0.65:
+                ticks.append((u, _format_age_short(age)))
+                last_x = x
+        if last_x >= gap * 0.85:
+            ticks.append((0.0, _format_age_short(span)))
+    else:
+        divs = max(2, min(6, int(math.floor(w / gap))))
+        for i in range(divs + 1):
+            frac = i / divs
+            age = (1.0 - frac) * span
+            lbl = "jetzt" if i == divs else _format_age_short(age)
+            ticks.append((frac, lbl))
+    return ticks
+
+
+class _ProjectedSeries:
+    """Projected points and metadata for logarithmic or peak-preserving rendering."""
+
+    __slots__ = (
+        "points",
+        "is_log",
+        "display_span_secs",
+        "recorded_span_secs",
+        "knee_secs",
+        "visible_peak",
+        "all_time_peak",
+        "has_compression",
+        "total_samples",
+    )
+
+    def __init__(
+        self,
+        points: List[Tuple[float, float, float, float, int, float, float]],
+        *,
+        is_log: bool,
+        display_span_secs: float,
+        recorded_span_secs: float,
+        knee_secs: float,
+        visible_peak: float,
+        all_time_peak: float,
+        has_compression: bool,
+        total_samples: int,
+    ) -> None:
+        # Each point tuple: (u, min_v, avg_v, max_v, count, age_old_s, age_new_s)
+        self.points = points
+        self.is_log = is_log
+        self.display_span_secs = display_span_secs
+        self.recorded_span_secs = recorded_span_secs
+        self.knee_secs = knee_secs
+        self.visible_peak = visible_peak
+        self.all_time_peak = all_time_peak
+        self.has_compression = has_compression
+        self.total_samples = total_samples
+
+    def nearest(
+        self, mouse_u: float
+    ) -> Optional[Tuple[float, float, float, float, int, float, float]]:
+        pts = self.points
+        if not pts:
+            return None
+        u = min(max(mouse_u, 0.0), 1.0)
+        if u + 0.04 < pts[0][0]:
+            return None
+        lo, hi = 0, len(pts)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if pts[mid][0] < u:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo == 0:
+            return pts[0]
+        if lo >= len(pts):
+            return pts[-1]
+        a = pts[lo - 1]
+        b = pts[lo]
+        return a if (u - a[0]) <= (b[0] - u) else b
+
+
+class _LogTimeSeries:
+    """Cascading power-of-2 multi-resolution history with bounded memory and zero peak loss."""
+
+    __slots__ = (
+        "_tier_cap",
+        "_tiers",
+        "first_ms",
+        "latest_ms",
+        "total_samples",
+        "all_time_peak",
+        "latest_val",
+    )
+
+    def __init__(self, tier_cap: int = 120) -> None:
+        self._tier_cap = max(16, int(tier_cap))
+        self._tiers: List[deque] = [deque()]
+        self.first_ms: int = 0
+        self.latest_ms: int = 0
+        self.total_samples: int = 0
+        self.all_time_peak: float = 0.0
+        self.latest_val: float = 0.0
+
+    def push(self, ts_ms: int, value: float) -> None:
+        clean = float(value) if math.isfinite(value) else 0.0
+        if self.total_samples == 0:
+            self.first_ms = ts_ms
+            mono_ts = ts_ms
+        else:
+            mono_ts = ts_ms if ts_ms >= self.latest_ms else self.latest_ms
+        self.latest_ms = mono_ts
+        self.total_samples += 1
+        self.latest_val = clean
+        if clean > self.all_time_peak:
+            self.all_time_peak = clean
+
+        tiers = self._tiers
+        tiers[0].append((mono_ts, mono_ts, clean, clean, clean, 1))
+        cap_limit = self._tier_cap + 2
+        t = 0
+        while t < len(tiers):
+            tier = tiers[t]
+            while len(tier) >= cap_limit:
+                a = tier.popleft()
+                b = tier.popleft()
+                cnt = a[5] + b[5]
+                avg = (a[3] * a[5] + b[3] * b[5]) / cnt if cnt > 0 else a[3]
+                merged = (
+                    a[0] if a[0] < b[0] else b[0],
+                    a[1] if a[1] > b[1] else b[1],
+                    a[2] if a[2] < b[2] else b[2],
+                    avg,
+                    a[4] if a[4] > b[4] else b[4],
+                    cnt,
+                )
+                if t + 1 < _MAX_LOG_TIERS:
+                    if len(tiers) <= t + 1:
+                        tiers.append(deque())
+                    tiers[t + 1].append(merged)
+                else:
+                    if tier:
+                        o = tier[0]
+                        ocnt = merged[5] + o[5]
+                        oavg = (merged[3] * merged[5] + o[3] * o[5]) / ocnt if ocnt > 0 else merged[3]
+                        tier[0] = (
+                            merged[0] if merged[0] < o[0] else o[0],
+                            merged[1] if merged[1] > o[1] else o[1],
+                            merged[2] if merged[2] < o[2] else o[2],
+                            oavg,
+                            merged[4] if merged[4] > o[4] else o[4],
+                            ocnt,
+                        )
+                    else:
+                        tier.appendleft(merged)
+            t += 1
+
+    def span_secs(self) -> float:
+        if self.total_samples <= 1:
+            return 0.0
+        return max(0, self.latest_ms - self.first_ms) / 1000.0
+
+    def bucket_count(self) -> int:
+        return sum(len(tier) for tier in self._tiers)
+
+    def project_antialiased(
+        self,
+        is_log: bool,
+        linear_span_secs: float,
+        min_log_span_secs: float,
+        knee_secs: float,
+        max_cols: int,
+    ) -> _ProjectedSeries:
+        recorded = self.span_secs()
+        display_span = (
+            max(recorded, max(min_log_span_secs, 1.0))
+            if is_log else max(linear_span_secs, 1.0)
+        )
+        knee = max(knee_secs, 0.5)
+        cols = max(16, min(320, int(max_cols)))
+
+        # Gather chronological buckets (oldest tier -> newest tier)
+        buckets: List[Tuple[int, int, float, float, float, int]] = []
+        for tier in reversed(self._tiers):
+            buckets.extend(tier)
+
+        if not buckets:
+            return _ProjectedSeries(
+                [],
+                is_log=is_log,
+                display_span_secs=display_span,
+                recorded_span_secs=recorded,
+                knee_secs=knee,
+                visible_peak=0.0,
+                all_time_peak=self.all_time_peak,
+                has_compression=False,
+                total_samples=self.total_samples,
+            )
+
+        if len(buckets) == 1:
+            b = buckets[0]
+            return _ProjectedSeries(
+                [(1.0, b[2], b[3], b[4], b[5], 0.0, 0.0)],
+                is_log=is_log,
+                display_span_secs=display_span,
+                recorded_span_secs=recorded,
+                knee_secs=knee,
+                visible_peak=b[4],
+                all_time_peak=self.all_time_peak,
+                has_compression=(b[5] > 1 and (b[4] - b[3]) > 1e-4),
+                total_samples=self.total_samples,
+            )
+
+        # Flat parallel lists per bin for low-overhead 30 FPS projection in Python
+        w_sum = [0.0] * cols
+        avg_sum = [0.0] * cols
+        b_min = [math.inf] * cols
+        b_max = [-math.inf] * cols
+        b_hits = [0] * cols
+        b_max_cnt = [0] * cols
+        b_age_old = [0.0] * cols
+        b_age_new = [math.inf] * cols
+
+        inv_cols = 1.0 / cols
+        latest_f = float(self.latest_ms)
+        log_denom = math.log(1.0 + display_span / knee) if is_log else 1.0
+        inv_log_denom = 1.0 / log_denom if log_denom > 1e-6 else 0.0
+        inv_span = 1.0 / display_span
+        _log = math.log
+        _exp = math.exp
+        visible_peak = 0.0
+        prev_end_ms = buckets[0][0]
+
+        for idx, b in enumerate(buckets):
+            s_ms = float(b[0]) if idx == 0 else float(prev_end_ms if prev_end_ms < b[0] else b[0])
+            e_ms = float(b[1])
+            prev_end_ms = b[1]
+
+            raw_age_old = (latest_f - s_ms) * 0.001
+            if raw_age_old < 0.0:
+                raw_age_old = 0.0
+            raw_age_new = (latest_f - e_ms) * 0.001
+            if raw_age_new < 0.0:
+                raw_age_new = 0.0
+
+            if not is_log and raw_age_new > display_span:
+                continue
+            b_max_v = b[4]
+            if b_max_v > visible_peak:
+                visible_peak = b_max_v
+
+            age_old = raw_age_old if raw_age_old < display_span else display_span
+            age_new = raw_age_new if raw_age_new < display_span else display_span
+
+            if is_log:
+                u0 = 1.0 - _log(1.0 + age_old / knee) * inv_log_denom
+                u1 = 1.0 - _log(1.0 + age_new / knee) * inv_log_denom
+            else:
+                u0 = 1.0 - age_old * inv_span
+                u1 = 1.0 - age_new * inv_span
+            if u0 < 0.0:
+                u0 = 0.0
+            elif u0 > 1.0:
+                u0 = 1.0
+            if u1 < 0.0:
+                u1 = 0.0
+            elif u1 > 1.0:
+                u1 = 1.0
+            if u1 < u0:
+                u0, u1 = u1, u0
+
+            b_min_v = b[2]
+            b_avg_v = b[3]
+            b_cnt = b[5]
+
+            if (u1 - u0) < 1e-6:
+                c = int(u0 * cols)
+                if c >= cols:
+                    c = cols - 1
+                w = 1e-4
+                w_sum[c] += w
+                avg_sum[c] += b_avg_v * w
+                if b_min_v < b_min[c]:
+                    b_min[c] = b_min_v
+                if b_max_v > b_max[c]:
+                    b_max[c] = b_max_v
+                b_hits[c] += 1
+                if b_cnt > b_max_cnt[c]:
+                    b_max_cnt[c] = b_cnt
+                if age_old > b_age_old[c]:
+                    b_age_old[c] = age_old
+                if age_new < b_age_new[c]:
+                    b_age_new[c] = age_new
+                continue
+
+            c0 = int(u0 * cols)
+            if c0 >= cols:
+                c0 = cols - 1
+            c1 = int(u1 * cols)
+            if c1 >= cols:
+                c1 = cols - 1
+            for c in range(c0, c1 + 1):
+                blo = c * inv_cols
+                bhi = (c + 1) * inv_cols
+                ov0 = u0 if u0 > blo else blo
+                ov1 = u1 if u1 < bhi else bhi
+                if ov1 <= ov0:
+                    continue
+                if is_log:
+                    a_hi = knee * (_exp((1.0 - ov0) * log_denom) - 1.0)
+                    a_lo = knee * (_exp((1.0 - ov1) * log_denom) - 1.0)
+                else:
+                    a_hi = (1.0 - ov0) * display_span
+                    a_lo = (1.0 - ov1) * display_span
+                dt_ov = a_hi - a_lo
+                if dt_ov < 1e-6:
+                    dt_ov = 1e-6
+                w_sum[c] += dt_ov
+                avg_sum[c] += b_avg_v * dt_ov
+                if b_min_v < b_min[c]:
+                    b_min[c] = b_min_v
+                if b_max_v > b_max[c]:
+                    b_max[c] = b_max_v
+                b_hits[c] += 1
+                if b_cnt > b_max_cnt[c]:
+                    b_max_cnt[c] = b_cnt
+                if a_hi > b_age_old[c]:
+                    b_age_old[c] = a_hi
+                if a_lo < b_age_new[c]:
+                    b_age_new[c] = a_lo
+
+        points: List[Tuple[float, float, float, float, int, float, float]] = []
+        has_compression = False
+        for c in range(cols):
+            ws = w_sum[c]
+            if ws <= 0.0:
+                continue
+            mx = b_max[c]
+            mn = b_min[c]
+            avg = avg_sum[c] / ws
+            if not math.isfinite(avg):
+                avg = mx
+            else:
+                lo_c = mn if mn < mx else mx
+                if avg < lo_c:
+                    avg = lo_c
+                elif avg > mx:
+                    avg = mx
+            if not math.isfinite(mn):
+                mn = avg
+            eff_cnt = max(b_max_cnt[c], b_hits[c], 1)
+            if eff_cnt > 1 and (mx - avg) > 1e-3:
+                has_compression = True
+            u = min(max((c + 0.5) * inv_cols, 0.0), 1.0)
+            anew = b_age_new[c] if math.isfinite(b_age_new[c]) else 0.0
+            points.append((u, mn, avg, mx, eff_cnt, b_age_old[c], anew))
+
+        if points:
+            if recorded >= display_span * 0.99 and points[0][0] <= inv_cols:
+                p0 = points[0]
+                points[0] = (0.0, p0[1], p0[2], p0[3], p0[4], p0[5], p0[6])
+            if points[-1][6] <= 0.05:
+                pl = points[-1]
+                points[-1] = (1.0, pl[1], pl[2], pl[3], pl[4], pl[5], pl[6])
+
+        return _ProjectedSeries(
+            points,
+            is_log=is_log,
+            display_span_secs=display_span,
+            recorded_span_secs=recorded,
+            knee_secs=knee,
+            visible_peak=visible_peak,
+            all_time_peak=self.all_time_peak,
+            has_compression=has_compression,
+            total_samples=self.total_samples,
+        )
+
+
+def _smooth_screen_y(pts: List[Tuple[float, float]], min_y: float, max_y: float) -> List[Tuple[float, float]]:
+    """Gentle 3-tap [0.25, 0.5, 0.25] screen-space smooth preserving endpoints."""
+    n = len(pts)
+    if n < 3:
+        return pts
+    out: List[Tuple[float, float]] = [pts[0]]
+    for i in range(1, n - 1):
+        sy = 0.25 * pts[i - 1][1] + 0.5 * pts[i][1] + 0.25 * pts[i + 1][1]
+        if sy < min_y:
+            sy = min_y
+        elif sy > max_y:
+            sy = max_y
+        out.append((pts[i][0], sy))
+    out.append(pts[-1])
+    return out
+
+
+def _smooth_peak_veil(
+    raw_max: List[Tuple[float, float]],
+    avg_pts: List[Tuple[float, float]],
+    min_y: float,
+) -> List[Tuple[float, float]]:
+    """Smooth peak veil points while guaranteeing veil stays at or above avg_pts (y <= avg.y)."""
+    n = min(len(raw_max), len(avg_pts))
+    if n < 3:
+        return raw_max
+    out: List[Tuple[float, float]] = []
+    for i in range(n):
+        if i == 0 or i == n - 1:
+            sy = raw_max[i][1]
+        else:
+            sy = 0.25 * raw_max[i - 1][1] + 0.5 * raw_max[i][1] + 0.25 * raw_max[i + 1][1]
+        ay = avg_pts[i][1]
+        if sy > ay:
+            sy = ay
+        if sy < min_y:
+            sy = min_y
+        out.append((raw_max[i][0], sy))
+    return out
+
+
 class SparklineWidget(QWidget):
     """
     Single horizontal sparkline with filled area.
-    Expects values 0–100 (percentage).
+    Supports both Classic 3s 30 FPS rolling mode and full-session Logarithmic
+    (plus 30s/120s/5m peak-preserving) modes backed by ``_LogTimeSeries``.
     """
     #: Hard lower bound below which a sparkline stops being readable.  The
     #: per-instance ``min_height`` parameter is only the PREFERRED height
@@ -3835,23 +4399,33 @@ class SparklineWidget(QWidget):
     #: this floor when the window shrinks, but never below it.  Keeping the
     #: hard minimum small guarantees the widget is never taller than the
     #: space its tile can give it, so it is never clipped: 0 % is ALWAYS the
-    #: visible bottom edge and 100 % the visible top edge.  (Previously
-    #: ``min_height`` was enforced as a hard Qt minimum; when the window was
-    #: shrunk the rows compressed below that minimum, the sparkline
-    #: overflowed its tile and the bottom of the graph -- the 0 % baseline
-    #: and every low value -- was silently cut off.)
+    #: visible bottom edge and 100 % the visible top edge.
     _HARD_MIN_H = 4
 
-    def __init__(self, color_hex: str, history_len: int = 90,
-                 min_height: int = 70, parent=None,
-                 value_formatter: Optional[Callable[[float], str]] = None) -> None:
+    def __init__(
+        self,
+        color_hex: str,
+        history_len: int = 90,
+        min_height: int = 70,
+        parent=None,
+        value_formatter: Optional[Callable[[float], str]] = None,
+        *,
+        log_tier_cap: int = 120,
+        scale_max: Optional[float] = 100.0,
+        log_auto_scale: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.color   = QColor(color_hex)
         self._protected_color = False
         self.history: deque = deque([0.0] * history_len, maxlen=history_len)
         self._raw_history: deque = deque([0.0] * history_len, maxlen=history_len)
+        self._log_series = _LogTimeSeries(tier_cap=log_tier_cap)
+        self._scale_max: Optional[float] = scale_max
+        self._log_auto_scale = bool(log_auto_scale)
+        self._proj_cache: Optional[Tuple[int, int, str, _ProjectedSeries]] = None
         self._value_formatter = value_formatter
         self._hover_idx: Optional[int] = None
+        self._hover_u: Optional[float] = None
         self._dirty  = False
         self._grid_cache: Optional[Tuple[int, int, QPixmap]] = None  # (w, h, pixmap)
         self._pref_h = dp(min_height)   # preferred height, see sizeHint()
@@ -3876,57 +4450,127 @@ class SparklineWidget(QWidget):
     def set_value_formatter(self, formatter: Optional[Callable[[float], str]]) -> None:
         self._value_formatter = formatter
 
+    def set_scale_max(self, value: Optional[float]) -> None:
+        """Update the upper Y-axis bound used in Log/peak-preserving modes."""
+        if value is not None and math.isfinite(value) and value > 0.0:
+            self._scale_max = float(value)
+
+    def log_span_secs(self) -> float:
+        return self._log_series.span_secs()
+
+    def log_all_time_peak(self) -> float:
+        return self._log_series.all_time_peak
+
     def _invalidate_theme(self) -> None:
         self._grid_cache = None
         self.update()
 
-    def add_value(self, value: float, raw_value: Optional[float] = None) -> None:
+    def _invalidate_view_mode(self) -> None:
+        self._grid_cache = None
+        self._proj_cache = None
+        self._hover_idx = None
+        self._hover_u = None
+        self.update()
+
+    def _format_value(self, raw: float) -> str:
+        if self._value_formatter is not None:
+            return self._value_formatter(raw)
+        return f"{raw:.1f}%"
+
+    def _project_for_width(self, plot_w: int) -> _ProjectedSeries:
+        mode = _ACTIVE_TIME_WINDOW
+        samples = self._log_series.total_samples
+        cache = self._proj_cache
+        if cache is not None and cache[0] == samples and cache[1] == plot_w and cache[2] == mode:
+            return cache[3]
+        cols = max(24, min(200, int(round(plot_w * 0.55))))
+        is_log = mode == "log"
+        linear_span = _TIME_WINDOW_SECONDS.get(mode, 30.0)
+        proj = self._log_series.project_antialiased(
+            is_log,
+            linear_span,
+            _TRICORDER_LOG_MIN_SPAN_SECS,
+            _TRICORDER_LOG_KNEE_SECS,
+            cols,
+        )
+        self._proj_cache = (samples, plot_w, mode, proj)
+        return proj
+
+    def _effective_log_max(self, proj: _ProjectedSeries) -> float:
+        base = self._scale_max
+        if self._log_auto_scale:
+            pk = max(base or 0.0, proj.visible_peak * 1.05, 1.0)
+            return pk
+        if base is not None and base > 0.0:
+            return max(base, proj.visible_peak) if proj.visible_peak > base else base
+        return max(proj.visible_peak * 1.05, 1.0)
+
+    def add_value(self, value: float, raw_value: Optional[float] = None,
+                  *, ts_ms: Optional[int] = None) -> None:
         self.history.append(value)
-        self._raw_history.append(value if raw_value is None else raw_value)
+        raw = value if raw_value is None else raw_value
+        self._raw_history.append(raw)
+        stamp = (
+            ts_ms if ts_ms is not None
+            else (_CURRENT_FRAME_TS_MS if _CURRENT_FRAME_TS_MS is not None
+                  else int(time.monotonic() * 1000))
+        )
+        self._log_series.push(stamp, raw)
         # Mark dirty but defer update - parent will batch-call update() once
         self._dirty = True
 
     def mouseMoveEvent(self, event) -> None:                                # type: ignore
-        n = len(self.history)
         w = max(self.width(), 1)
-        if n > 0:
+        if _ACTIVE_TIME_WINDOW == "3s":
+            n = len(self.history)
+            if n > 0:
+                frac = min(max(event.position().x() / w, 0.0), 1.0)
+                idx = min(n - 1, max(0, round(frac * (n - 1))))
+                if idx != self._hover_idx:
+                    self._hover_idx = idx
+                    self.update()
+                raw = self._raw_history[idx] if idx < len(self._raw_history) else self.history[idx]
+                age_s = (n - 1 - idx) / 30.0
+                val_txt = self._format_value(raw)
+                age_txt = "jetzt" if age_s < 0.05 else f"-{age_s:.1f}s"
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    f"{val_txt}  ({age_txt})",
+                    self,
+                )
+        else:
             frac = min(max(event.position().x() / w, 0.0), 1.0)
-            idx = min(n - 1, max(0, round(frac * (n - 1))))
-            if idx != self._hover_idx:
-                self._hover_idx = idx
-                self.update()
-            raw = self._raw_history[idx] if idx < len(self._raw_history) else self.history[idx]
-            age_s = (n - 1 - idx) / 30.0
-            val_txt = (
-                self._value_formatter(raw)
-                if self._value_formatter is not None
-                else f"{raw:.1f}%"
-            )
-            age_txt = "jetzt" if age_s < 0.05 else f"-{age_s:.1f}s"
-            QToolTip.showText(
-                event.globalPosition().toPoint(),
-                f"{val_txt}  ({age_txt})",
-                self,
-            )
+            self._hover_u = frac
+            self.update()
+            proj = self._project_for_width(w)
+            pt = proj.nearest(frac)
+            if pt is not None:
+                _u, _mn, avg_v, max_v, cnt, age_old, age_new = pt
+                age_mid = 0.5 * (age_old + age_new)
+                age_txt = _format_age_short(age_mid)
+                if cnt > 1 and abs(max_v - avg_v) > 0.25:
+                    tip = (
+                        f"Ø {self._format_value(avg_v)} · "
+                        f"Peak {self._format_value(max_v)}  ({age_txt})"
+                    )
+                else:
+                    tip = f"{self._format_value(avg_v)}  ({age_txt})"
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            else:
+                QToolTip.hideText()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:                                    # type: ignore
-        if self._hover_idx is not None:
+        if self._hover_idx is not None or self._hover_u is not None:
             self._hover_idx = None
+            self._hover_u = None
             QToolTip.hideText()
             self.update()
         super().leaveEvent(event)
 
     def recent_avg(self, count: int = 30) -> float:
-        """Raw, unsmoothed value for the percentage number.
-
-        Despite the name (kept for call-site compatibility) this returns the
-        latest instantaneous sample straight through -- no EMA, no peak-hold,
-        no averaging.  The number reacts on the very next frame and drops to
-        0 instantly when a core/engine goes idle.  (Previously this returned a
-        peak-hold envelope with a ~0.4 %/frame release, which took tens of
-        seconds to decay and made every % feel sluggish.)
-        """
+        """Raw, unsmoothed value for the percentage number."""
+        del count
         return self.history[-1] if self.history else 0.0
 
     def batch_update(self) -> None:
@@ -3936,7 +4580,7 @@ class SparklineWidget(QWidget):
             self.update()
 
     def _ensure_grid_cache(self, w: int, h: int):
-        """Cache gridlines pixmap — regenerated only on resize."""
+        """Cache classic gridlines pixmap — regenerated only on resize."""
         if self._grid_cache and self._grid_cache[0] == w and self._grid_cache[1] == h:
             return self._grid_cache[2]
         px = QPixmap(w, h)
@@ -3947,12 +4591,7 @@ class SparklineWidget(QWidget):
         pitch = dp(25)
         for x in range(pitch, w, pitch):
             p.drawLine(x, 0, x, h)
-        # Value axis: gridlines at fixed 25 % steps so the bottom edge is
-        # always 0 % and the top edge always 100 %, at ANY tile height.  The
-        # grid rescales with the tile and is identical across the global
-        # tiles and the CPU core boxes (previously a fixed 15 px texture was
-        # tiled from the top, leaving a partial cell at the bottom and a
-        # different line count in every tile).
+        # Value axis: gridlines at fixed 25 % steps so 0% is always bottom and 100% top.
         for q in (1, 2, 3):
             y = round(h * q / 4)
             p.drawLine(0, y, w, y)
@@ -3960,13 +4599,238 @@ class SparklineWidget(QWidget):
         self._grid_cache = (w, h, px)
         return px
 
+    def _paint_log_mode(self, painter: QPainter, w: int, h: int) -> None:
+        """Render Logarithmic session or peak-preserving windowed history with peak veil."""
+        is_light = _ACTIVE_THEME == "light"
+        is_log = _ACTIVE_TIME_WINDOW == "log"
+        bg_col = QColor(_theme_color("graph_bg"))
+        grid_col = QColor(_theme_color("graph_grid"))
+        stroke_col = _themed_graph_color(self.color, protected=self._protected_color)
+
+        painter.fillRect(0, 0, w, h, bg_col)
+
+        show_footer = h >= dp(46) and w >= dp(120)
+        footer_h = dp(13) if show_footer else 0
+        plot_h = max(4, h - footer_h)
+
+        proj = self._project_for_width(w)
+        max_v = max(self._effective_log_max(proj), 1e-4)
+
+        # Subtle zone separation in Log mode: compressed history (left) vs 0..6s live (right)
+        if is_log and proj.recorded_span_secs > _TRICORDER_LOG_KNEE_SECS * 0.5:
+            knee_u = _log_age_to_u(
+                _TRICORDER_LOG_KNEE_SECS, proj.display_span_secs, proj.knee_secs)
+            if 0.06 < knee_u < 0.94:
+                kx = knee_u * w
+                hist_shade = QColor(_theme_color("hist_shade"))
+                hist_shade.setAlpha(12 if is_light else 48)
+                painter.fillRect(QRectF(0.0, 0.0, kx, float(plot_h)), hist_shade)
+                live_tint = QColor(stroke_col)
+                live_tint.setAlpha(8)
+                painter.fillRect(QRectF(kx, 0.0, max(0.0, w - kx), float(plot_h)), live_tint)
+                dash_col = QColor(stroke_col)
+                dash_col.setAlpha(82 if is_light else 68)
+                dash_pen = QPen(dash_col, 1, Qt.PenStyle.DashLine)  # type: ignore
+                painter.setPen(dash_pen)
+                ix = int(round(kx))
+                painter.drawLine(ix, 0, ix, plot_h)
+
+        # Micro time-axis footer background & divider
+        if show_footer:
+            painter.fillRect(0, plot_h, w, footer_h, QColor(_theme_color("axis_footer_bg")))
+            div_col = QColor(grid_col)
+            div_col.setAlpha(200)
+            painter.setPen(QPen(div_col, 1))
+            painter.drawLine(0, plot_h, w, plot_h)
+
+        # Horizontal 25/50/75% gridlines
+        painter.setPen(QPen(grid_col, 1))
+        for q in (1, 2, 3):
+            y = round(plot_h * q / 4)
+            painter.drawLine(0, y, w, y)
+
+        # Vertical logarithmic/windowed time ticks + optional overlap-free footer labels
+        ticks = _pick_time_ticks(
+            is_log,
+            proj.display_span_secs,
+            proj.knee_secs,
+            float(w),
+            float(dp(54)),
+        )
+        vgrid_col = QColor(grid_col)
+        vgrid_col.setAlpha(155)
+        axis_font: Optional[QFont] = None
+        axis_fm: Optional[QFontMetrics] = None
+        if show_footer:
+            axis_font = QFont("Consolas", max(7, int(round(7.5 * _DP_SCALE))))
+            axis_fm = QFontMetrics(axis_font)
+        # Draw vertical gridlines for all ticks, and guard label bounding boxes so
+        # narrow tiles never crowd adjacent labels (e.g. "-50s -30s" or "-2s jetzt").
+        drawn_spans: List[Tuple[int, int]] = []
+        min_lbl_pad = max(4, dp(4))
+        for u, lbl in ticks:
+            tx = int(round(u * w))
+            if 0.01 < u < 0.99:
+                painter.setPen(QPen(vgrid_col, 1))
+                painter.drawLine(tx, 0, tx, plot_h)
+            if show_footer and axis_font is not None and axis_fm is not None:
+                tw = axis_fm.horizontalAdvance(lbl)
+                if u <= 0.01:
+                    lx = 3
+                elif u >= 0.99:
+                    lx = max(2, w - tw - 3)
+                else:
+                    lx = max(2, min(w - tw - 2, tx - tw // 2))
+                rx = lx + tw
+                if any(not (rx + min_lbl_pad <= a or lx >= b + min_lbl_pad)
+                       for a, b in drawn_spans):
+                    continue
+                drawn_spans.append((lx, rx))
+                painter.setFont(axis_font)
+                painter.setPen(QPen(QColor(_theme_color("axis_text"))))
+                baseline = plot_h + footer_h - max(2, dp(2))
+                painter.drawText(lx, baseline, lbl)
+
+        pts = proj.points
+        if len(pts) >= 2:
+            raw_avg: List[Tuple[float, float]] = []
+            raw_max: List[Tuple[float, float]] = []
+            inv_max = 1.0 / max_v
+            ph_f = float(plot_h)
+            w_f = float(w)
+            for p in pts:
+                px = p[0] * w_f
+                na = p[2] * inv_max
+                if na < 0.0:
+                    na = 0.0
+                elif na > 1.0:
+                    na = 1.0
+                nm = p[3] * inv_max
+                if nm < 0.0:
+                    nm = 0.0
+                elif nm > 1.0:
+                    nm = 1.0
+                raw_avg.append((px, ph_f - na * ph_f))
+                raw_max.append((px, ph_f - nm * ph_f))
+
+            avg_pts = _smooth_screen_y(raw_avg, 0.0, ph_f)
+            veil_pts = _smooth_peak_veil(raw_max, avg_pts, 0.0)
+
+            # Translucent Peak Veil between avg_pts and veil_pts when compressed
+            if proj.has_compression:
+                poly = QPolygonF()
+                for x, y in veil_pts:
+                    poly.append(QPointF(x, y))
+                for x, y in reversed(avg_pts):
+                    poly.append(QPointF(x, y))
+                veil_fill = QColor(stroke_col)
+                veil_fill.setAlpha(40 if is_light else 34)
+                painter.setBrush(QBrush(veil_fill))
+                painter.setPen(Qt.PenStyle.NoPen)  # type: ignore
+                painter.drawPolygon(poly)
+
+                veil_path = QPainterPath()
+                veil_path.moveTo(veil_pts[0][0], veil_pts[0][1])
+                for x, y in veil_pts[1:]:
+                    veil_path.lineTo(x, y)
+                veil_line = QColor(stroke_col)
+                veil_line.setAlpha(115 if is_light else 105)
+                painter.setBrush(Qt.BrushStyle.NoBrush)  # type: ignore
+                painter.setPen(QPen(veil_line, 1))
+                painter.drawPath(veil_path)
+
+            # Primary area fill + crisp smoothed average trace
+            avg_path = QPainterPath()
+            avg_path.moveTo(avg_pts[0][0], avg_pts[0][1])
+            for x, y in avg_pts[1:]:
+                avg_path.lineTo(x, y)
+
+            fill_path = QPainterPath(avg_path)
+            fill_path.lineTo(avg_pts[-1][0], ph_f)
+            fill_path.lineTo(avg_pts[0][0], ph_f)
+            fill_path.closeSubpath()
+            fc = QColor(stroke_col)
+            fc.setAlpha(48 if is_light else 40)
+            painter.setBrush(QBrush(fc))
+            painter.setPen(Qt.PenStyle.NoPen)  # type: ignore
+            painter.drawPath(fill_path)
+
+            stroke_w = 1.5 if plot_h < dp(20) else 2.0
+            painter.setBrush(Qt.BrushStyle.NoBrush)  # type: ignore
+            painter.setPen(QPen(stroke_col, stroke_w))
+            painter.drawPath(avg_path)
+
+            if plot_h >= dp(20):
+                lx, ly = avg_pts[-1]
+                painter.setBrush(QBrush(stroke_col))
+                painter.setPen(Qt.PenStyle.NoPen)  # type: ignore
+                painter.drawEllipse(QPointF(lx, ly), 2.6, 2.6)
+        elif len(pts) == 1:
+            p0 = pts[0]
+            ny = min(max(p0[2] / max_v, 0.0), 1.0)
+            painter.setBrush(QBrush(stroke_col))
+            painter.setPen(Qt.PenStyle.NoPen)  # type: ignore
+            painter.drawEllipse(QPointF(w - 2.0, plot_h - ny * plot_h), 2.5, 2.5)
+
+        # Subtle top-left Peak badge on spacious tiles so session spikes stand out at a glance
+        if plot_h >= dp(34) and w >= dp(140) and proj.visible_peak > 0.5:
+            pk_txt = f"Pk {self._format_value(proj.visible_peak)}"
+            chip_font = QFont("Consolas", max(7, int(round(8.0 * _DP_SCALE))))
+            cfm = QFontMetrics(chip_font)
+            tw = cfm.horizontalAdvance(pk_txt)
+            th = cfm.height()
+            cr = QRectF(3.0, 2.5, float(tw + 8), float(th + 2))
+            chip_bg = QColor(_theme_color("chip_bg"))
+            chip_bg.setAlpha(215 if is_light else 195)
+            chip_border = QColor(stroke_col)
+            chip_border.setAlpha(85)
+            painter.setBrush(QBrush(chip_bg))
+            painter.setPen(QPen(chip_border, 1))
+            painter.drawRoundedRect(cr, 2.5, 2.5)
+            painter.setFont(chip_font)
+            painter.setPen(QPen(QColor(_theme_color("chip_text"))))
+            painter.drawText(
+                int(cr.left() + 4),
+                int(cr.top() + cfm.ascent() + 1),
+                pk_txt,
+            )
+
+        # Hover crosshair (avg dot + peak ring connector when compressed)
+        if self._hover_u is not None:
+            pt = proj.nearest(self._hover_u)
+            if pt is not None:
+                hx = pt[0] * w
+                na = min(max(pt[2] / max_v, 0.0), 1.0)
+                nm = min(max(pt[3] / max_v, 0.0), 1.0)
+                ya = plot_h - na * plot_h
+                ym = plot_h - nm * plot_h
+                guide = QColor(stroke_col)
+                guide.setAlpha(155)
+                painter.setPen(QPen(guide, 1, Qt.PenStyle.DashLine))  # type: ignore
+                painter.drawLine(int(round(hx)), 0, int(round(hx)), plot_h)
+                if pt[4] > 1 and (ya - ym) > 2.5:
+                    stem = QColor(stroke_col)
+                    stem.setAlpha(140)
+                    painter.setPen(QPen(stem, 1.5))
+                    painter.drawLine(QPointF(hx, ym), QPointF(hx, ya))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)  # type: ignore
+                    painter.setPen(QPen(stroke_col, 1.3))
+                    painter.drawEllipse(QPointF(hx, ym), 2.5, 2.5)
+                painter.setBrush(QBrush(stroke_col))
+                painter.setPen(Qt.PenStyle.NoPen)  # type: ignore
+                painter.drawEllipse(QPointF(hx, ya), 3.0, 3.0)
+
     def paintEvent(self, _) -> None:                                        # type: ignore
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setClipRect(self.rect())
         w, h = self.width(), self.height()
 
-        # Optimized: draw cached gridlines pixmap instead of per-frame line loops
+        if _ACTIVE_TIME_WINDOW != "3s":
+            self._paint_log_mode(painter, w, h)
+            return
+
+        # Classic 3s 30 FPS mode: cached gridlines pixmap + flat filled polyline
         grid_px = self._ensure_grid_cache(w, h)
         painter.drawPixmap(0, 0, grid_px)
 
@@ -4064,7 +4928,7 @@ class MasterMetricBox(QFrame):
         header.addWidget(self.val_lbl)
         layout.addLayout(header)
 
-        self.graph = SparklineWidget(color_hex, min_height=18)
+        self.graph = SparklineWidget(color_hex, min_height=18, log_tier_cap=64)
         layout.addWidget(self.graph)
 
     def update_val(self, val: float, text: Optional[str] = None) -> None:
@@ -4397,6 +5261,9 @@ class MetricTile(BaseTile):
         self._graph = SparklineWidget(self._color_hex, value_formatter=self._value_formatter)
         outer.addWidget(self._graph)
 
+    def set_scale_max(self, value: Optional[float]) -> None:
+        self._graph.set_scale_max(value)
+
     def _apply_accent_colors(self) -> None:
         super()._apply_accent_colors()
         _set_themed_style(
@@ -4450,6 +5317,8 @@ class PowerTile(BaseTile):
         self._graph = SparklineWidget(
             self._color_hex,
             value_formatter=lambda w: f"{w:.0f} W" if w >= 100 else f"{w:.1f} W",
+            scale_max=self._peak_watts,
+            log_auto_scale=True,
         )
         outer.addWidget(self._graph)
 
@@ -4480,9 +5349,14 @@ class PowerTile(BaseTile):
             # Very slow release keeps the graph scale stable while still
             # recovering after a temporary over-power spike.
             self._peak_watts = max(self._baseline, self._peak_watts * 0.9995)
+        self._graph.set_scale_max(self._peak_watts)
         self._graph.add_value(min(value / self._peak_watts * 100.0, 100.0), raw_value=value)
         self._value_lbl.setText(f"{value:.0f} W" if value >= 100 else f"{value:.1f} W")
-        self._scale_lbl.setText(f"Skala {self._peak_watts:.0f} W")
+        eff_scale = (
+            max(self._peak_watts, self._graph.log_all_time_peak() * 1.05)
+            if _ACTIVE_TIME_WINDOW == "log" else self._peak_watts
+        )
+        self._scale_lbl.setText(f"Skala {eff_scale:.0f} W")
 
     def batch_update(self) -> None:
         self._graph.batch_update()
@@ -4535,7 +5409,11 @@ class DriveTile(BaseTile):
         self._r_lbl.setStyleSheet(
             f"color: {DRIVE_R_COLOR}; font-size: {font_size(12)}; font-weight: bold;")
         _set_responsive_label_width(self._r_lbl, 12)
-        self._r_graph = SparklineWidget(DRIVE_R_COLOR, min_height=24, value_formatter=lambda v: f"R {_fmt_mbps(v)}")
+        self._r_graph = SparklineWidget(
+            DRIVE_R_COLOR, min_height=24,
+            value_formatter=lambda v: f"R {_fmt_mbps(v)}",
+            scale_max=self._peak, log_auto_scale=True,
+        )
         self._r_val   = QLabel("0 MB/s")
         self._r_val.setStyleSheet(f"color: {DRIVE_R_COLOR}; font-size: {font_size(12)};")
         _set_responsive_label_width(self._r_val, 72)
@@ -4552,7 +5430,11 @@ class DriveTile(BaseTile):
         self._w_lbl.setStyleSheet(
             f"color: {DRIVE_W_COLOR}; font-size: {font_size(12)}; font-weight: bold;")
         _set_responsive_label_width(self._w_lbl, 12)
-        self._w_graph = SparklineWidget(DRIVE_W_COLOR, min_height=24, value_formatter=lambda v: f"W {_fmt_mbps(v)}")
+        self._w_graph = SparklineWidget(
+            DRIVE_W_COLOR, min_height=24,
+            value_formatter=lambda v: f"W {_fmt_mbps(v)}",
+            scale_max=self._peak, log_auto_scale=True,
+        )
         self._w_val   = QLabel("0 MB/s")
         self._w_val.setStyleSheet(f"color: {DRIVE_W_COLOR}; font-size: {font_size(12)};")
         _set_responsive_label_width(self._w_val, 72)
@@ -4595,6 +5477,8 @@ class DriveTile(BaseTile):
         r_pct = read_mbps  / self._peak * 100.0
         w_pct = write_mbps / self._peak * 100.0
 
+        self._r_graph.set_scale_max(self._peak)
+        self._w_graph.set_scale_max(self._peak)
         self._r_graph.add_value(r_pct, raw_value=read_mbps)
         self._w_graph.add_value(w_pct, raw_value=write_mbps)
         self._r_val.setText(_fmt_mbps(read_mbps))
@@ -5937,6 +6821,7 @@ class OptionsDialog(QDialog):
         autostart_mode: str,
         *,
         autostart_delay_secs: int = 0,
+        time_window: str = "3s",
         has_custom_colors: bool = False,
         tray_available: bool = True,
         parent=None,
@@ -6044,6 +6929,40 @@ class OptionsDialog(QDialog):
         )
         layout.addWidget(self._mode_hint)
 
+        layout.addSpacing(6)
+        view_hdr = QLabel("Graph-Ansicht")
+        _set_themed_style(view_hdr, "color: #00ff88; font-size: 12px; font-weight: bold;")
+        layout.addWidget(view_hdr)
+
+        view_row = QHBoxLayout()
+        view_row.setContentsMargins(20, 0, 0, 0)
+        view_row.setSpacing(8)
+        view_lbl = QLabel("Zeitfenster:")
+        _set_themed_style(view_lbl, "color: #aaa; font-size: 12px;")
+        self._combo_view = QComboBox()
+        for key in _TIME_WINDOWS:
+            lbl = _TIME_WINDOW_LABELS[key]
+            if key == "3s":
+                lbl = f"{lbl} (Standard)"
+            self._combo_view.addItem(lbl, key)
+        view_idx = self._combo_view.findData(_normalise_time_window(time_window))
+        self._combo_view.setCurrentIndex(max(0, view_idx))
+        self._combo_view.setToolTip(
+            "Zwischen Classic (3s Live @ 30 FPS) und Log (komprimierter Session-Verlauf "
+            "mit Spitzenwerterhaltung) umschalten."
+        )
+        view_row.addWidget(view_lbl)
+        view_row.addWidget(self._combo_view, 1)
+        layout.addLayout(view_row)
+
+        view_hint = QLabel(
+            "Der Log-Verlauf wird ab dem Start im Hintergrund aufgezeichnet, sodass beim "
+            "Umschalten sofort die gesamte Session-Historie sichtbar ist."
+        )
+        view_hint.setWordWrap(True)
+        _set_themed_style(view_hint, "color: #888; font-size: 11px; padding-left: 20px;")
+        layout.addWidget(view_hint)
+
         if has_custom_colors:
             layout.addSpacing(4)
             self._btn_reset_colors = QPushButton("↺  Alle benutzerdefinierten Kachelfarben zurücksetzen")
@@ -6109,6 +7028,9 @@ class OptionsDialog(QDialog):
 
     def delay_secs(self) -> int:
         return _normalise_autostart_delay(self._spin_delay.value())
+
+    def time_window(self) -> str:
+        return _normalise_time_window(self._combo_view.currentData())
 
     def reset_colors_requested(self) -> bool:
         return bool(self._reset_colors)
@@ -7094,6 +8016,8 @@ class TricorderDashboard(QMainWindow):
         initial_cfg = _load_config_file()
         sanitised_cfg = _sanitise_config(initial_cfg)
         self._theme = _set_active_theme(sanitised_cfg['theme'])
+        self._time_window = _set_active_time_window(
+            initial_cfg.get('time_window', '3s'))
         self._minimize_to_tray = sanitised_cfg['minimize_to_tray']
         self._close_to_tray = sanitised_cfg['close_to_tray']
         self._autostart_enabled = sanitised_cfg['autostart']
@@ -7323,6 +8247,34 @@ class TricorderDashboard(QMainWindow):
         now = datetime.now()
         self._time_lbl.setText(now.strftime("%H:%M:%S"))
         self._date_lbl.setText(now.strftime("%d.%m.%Y"))
+        self._update_log_span_pill()
+
+    def _log_session_span_secs(self) -> float:
+        cpu_tile = self._tiles.get("cpu_total")
+        if cpu_tile is not None and hasattr(cpu_tile, "_graph"):
+            return float(cpu_tile._graph.log_span_secs())
+        best = 0.0
+        for tw in self.thread_widgets.values():
+            best = max(best, float(tw.graph.log_span_secs()))
+        return best
+
+    def _update_log_span_pill(self) -> None:
+        if not hasattr(self, '_log_span_lbl'):
+            return
+        compact = self.width() < 1150
+        editing = self._btn_edit.isChecked() if hasattr(self, '_btn_edit') else False
+        show_pill = self._time_window == "log" and not compact and not editing
+        self._log_span_lbl.setVisible(show_pill)
+        if show_pill:
+            span_s = max(self._log_session_span_secs(), 1.0)
+            span_lbl = _format_span_label(span_s)
+            self._log_span_lbl.setText(f"LOG · {span_lbl}")
+            self._log_span_lbl.setToolTip(
+                f"Logarithmische Session-Ansicht ({span_lbl})\n"
+                "• Linie: zeitgewichteter Durchschnitt\n"
+                "• Band: Spitzenwerte (Peaks)\n"
+                f"• Gestrichelte Linie: 0–{int(_TRICORDER_LOG_KNEE_SECS)} s Live-Detail vs. komprimierte Historie"
+            )
 
     def _update_header_responsiveness(self, width: int) -> None:
         """Keep the clock and edit actions usable in the compact header."""
@@ -7331,7 +8283,7 @@ class TricorderDashboard(QMainWindow):
         compact = width < 1050
         editing = self._btn_edit.isChecked()
         self._title_lbl.setVisible(not compact)
-        self._info_lbl.setVisible(width >= 1200)
+        self._info_lbl.setVisible(width >= 1280)
         self._btn_update.setVisible(not (compact and editing))
         self._btn_options.setVisible(not (compact and editing))
         self._btn_options.setText("⚙" if compact else "⚙  Optionen")
@@ -7340,6 +8292,11 @@ class TricorderDashboard(QMainWindow):
             if compact else ("✔  Fertig" if editing else "✏  Edit Layout"))
         self._btn_add.setText("＋" if compact else "＋  Add Tile")
         self._btn_reset.setText("↺" if compact else "↺  Reset")
+        if hasattr(self, '_view_combo'):
+            self._view_combo.setVisible(not (compact and editing))
+            self._view_combo.setMinimumWidth(dp(92 if compact else 112))
+            self._view_combo.setMaximumWidth(dp(106 if compact else 128))
+        self._update_log_span_pill()
         self._theme_combo.setMinimumWidth(dp(88 if compact else 0))
         self._theme_combo.setMaximumWidth(dp(95 if compact else 105))
         self._clock_panel.setMinimumWidth(dp(135 if compact else 0))
@@ -7381,6 +8338,36 @@ class TricorderDashboard(QMainWindow):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             )
         self._clock_panel.updateGeometry()
+
+    def _on_view_mode_changed(self, _index: int) -> None:
+        window = self._view_combo.currentData()
+        self._apply_time_window_selection(str(window or "3s"), persist=True)
+
+    def _apply_time_window_selection(self, window: str, *, persist: bool) -> None:
+        self._time_window = _set_active_time_window(window)
+        if hasattr(self, '_view_combo'):
+            idx = self._view_combo.findData(self._time_window)
+            if idx >= 0 and idx != self._view_combo.currentIndex():
+                self._view_combo.blockSignals(True)
+                self._view_combo.setCurrentIndex(idx)
+                self._view_combo.blockSignals(False)
+        for spark in self.findChildren(SparklineWidget):
+            spark._invalidate_view_mode()
+        for tile in self._tiles.values():
+            if isinstance(tile, PowerTile):
+                eff_scale = (
+                    max(tile._peak_watts, tile._graph.log_all_time_peak() * 1.05)
+                    if self._time_window == "log" else tile._peak_watts
+                )
+                tile._scale_lbl.setText(f"Skala {eff_scale:.0f} W")
+        self._update_log_span_pill()
+        if persist:
+            try:
+                data = _load_config_file()
+                data['time_window'] = self._time_window
+                _save_config_file(data)
+            except Exception as exc:
+                logger.warning("View mode save failed: %s", exc)
 
     def _on_theme_changed(self, _index: int) -> None:
         theme = self._theme_combo.currentData()
@@ -7478,6 +8465,31 @@ class TricorderDashboard(QMainWindow):
                   self._btn_add, self._btn_minus, self._cols_lbl,
                   self._btn_plus, self._btn_reset):
             hdr.addWidget(w)
+
+        self._log_span_lbl = QLabel("LOG · 1s")
+        _set_themed_style(
+            self._log_span_lbl,
+            f"background: #1a2a1a; color: #00ff88; border: 1px solid #2a4a2a; "
+            f"border-radius: 5px; padding: 3px 7px; font-family: Consolas; "
+            f"font-size: {font_size(10)}; font-weight: bold;",
+        )
+        self._log_span_lbl.hide()
+        hdr.addSpacing(dp(6))
+        hdr.addWidget(self._log_span_lbl)
+
+        self._view_combo = QComboBox()
+        for key in _TIME_WINDOWS:
+            self._view_combo.addItem(_TIME_WINDOW_LABELS[key], key)
+        self._view_combo.setToolTip(
+            "Graph-Ansicht umschalten: Classic (3s Live @ 30 FPS) oder "
+            "Log (komprimierter Session-Verlauf mit Spitzenwerterhaltung)"
+        )
+        self._view_combo.setMaximumWidth(dp(128))
+        view_index = self._view_combo.findData(self._time_window)
+        self._view_combo.setCurrentIndex(max(0, view_index))
+        self._view_combo.currentIndexChanged.connect(self._on_view_mode_changed)
+        hdr.addSpacing(dp(6))
+        hdr.addWidget(self._view_combo)
 
         self._theme_combo = QComboBox()
         self._theme_combo.addItem("Darkmode", "dark")
@@ -7660,11 +8672,14 @@ class TricorderDashboard(QMainWindow):
             reg(f"gpu_{gi}_codec",
                 GPUCodecTile(f"gpu_{gi}_codec", sn, pal),
                 f"{sn} · Video Codec")
-            reg(f"gpu_{gi}_vram",
-                MetricTile(f"gpu_{gi}_vram", f"{sn} · VRAM", pal[3],
-                           initial_text=f"0.0/{gvram:.0f} GB" if gvram else "0.0/0 GB",
-                           value_formatter=lambda gb: f"{gb:.1f} GB"),
-                f"{sn} · VRAM")
+            vram_tile = MetricTile(
+                f"gpu_{gi}_vram", f"{sn} · VRAM", pal[3],
+                initial_text=f"0.0/{gvram:.0f} GB" if gvram else "0.0/0 GB",
+                value_formatter=lambda gb: f"{gb:.1f} GB",
+            )
+            if gvram and gvram > 0:
+                vram_tile.set_scale_max(gvram)
+            reg(f"gpu_{gi}_vram", vram_tile, f"{sn} · VRAM")
             reg(f"gpu_{gi}_power",
                 PowerTile(f"gpu_{gi}_power", f"{sn} · Leistungsaufnahme",
                           pal[2], 350.0),
@@ -7882,6 +8897,7 @@ class TricorderDashboard(QMainWindow):
             self._autostart_enabled,
             self._autostart_mode,
             autostart_delay_secs=self._autostart_delay_secs,
+            time_window=self._time_window,
             has_custom_colors=self._tile_grid.has_custom_colors(),
             tray_available=_system_tray_available(),
             parent=parent,
@@ -7894,6 +8910,7 @@ class TricorderDashboard(QMainWindow):
                 autostart_mode,
             ) = dlg.values()
             delay_secs = dlg.delay_secs()
+            selected_window = dlg.time_window()
             if self._apply_app_options(
                 minimize_to_tray=minimize_to_tray,
                 close_to_tray=close_to_tray,
@@ -7902,8 +8919,11 @@ class TricorderDashboard(QMainWindow):
                 autostart_delay_secs=delay_secs,
                 sync_os_autostart=True,
                 show_errors=True,
-            ) and dlg.reset_colors_requested():
-                self._tile_grid.reset_all_colors()
+            ):
+                if selected_window != self._time_window:
+                    self._apply_time_window_selection(selected_window, persist=True)
+                if dlg.reset_colors_requested():
+                    self._tile_grid.reset_all_colors()
 
     def _apply_app_options(
         self,
@@ -8175,60 +9195,68 @@ class TricorderDashboard(QMainWindow):
             self._update_ui(m)
 
     def _update_ui(self, m: SystemMetrics) -> None:
+        global _CURRENT_FRAME_TS_MS
         self._metric_frames += 1
         _t = self._tiles.get
+        _CURRENT_FRAME_TS_MS = int(time.monotonic() * 1000)
+        try:
+            # Optimized: direct attribute access instead of isinstance() checks
+            # Tiles are registered with known types - no runtime type checking needed
 
-        # Optimized: direct attribute access instead of isinstance() checks
-        # Tiles are registered with known types - no runtime type checking needed
-
-        w = _t("cpu_total")
-        if w:
-            w.update_val(m.cpu_total_percent)
-        w = _t("ram")
-        if w:
-            w.update_val(m.ram_percent, f"{m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB",
-                         raw_value=m.ram_used_gb)
-        w = _t("cpu_power")
-        if w:
-            w.update_power(m.cpu_power_watts)
-        w = _t("igpu")
-        if w:
-            w.update_val(m.igpu_percent)
-
-        for i, gm in enumerate(m.gpus):
-            w_total = _t(f"gpu_{i}_total")
-            if w_total:
-                w_total.update_val(gm.gpu_total_percent)
-            w_3d = _t(f"gpu_{i}_3d")
-            if w_3d:
-                w_3d.update_3d_compute(
-                    gm.gpu_3d_percent, gm.gpu_compute_percent)
-            w_copy = _t(f"gpu_{i}_copy")
-            if w_copy:
-                w_copy.update_copy(gm.gpu_copy0_percent, gm.gpu_copy1_percent)
-            w_codec = _t(f"gpu_{i}_codec")
-            if w_codec:
-                w_codec.update_codec(gm.gpu_codec_percent)
-            vp = (gm.gpu_vram_used_gb / gm.gpu_vram_total_gb * 100) if gm.gpu_vram_total_gb else 0
-            w_vram = _t(f"gpu_{i}_vram")
-            if w_vram:
-                w_vram.update_val(
-                    vp,
-                    f"{gm.gpu_vram_used_gb:.1f}/{gm.gpu_vram_total_gb:.0f} GB",
-                    raw_value=gm.gpu_vram_used_gb,
-                )
-            w_power = _t(f"gpu_{i}_power")
-            if w_power:
-                w_power.update_power(gm.gpu_power_watts)
-
-        for dm in m.drives:
-            w = _t(f"drive_{dm.key}")
+            w = _t("cpu_total")
             if w:
-                w.update_drive(dm.read_mbps, dm.write_mbps)
+                w.update_val(m.cpu_total_percent)
+            w = _t("ram")
+            if w:
+                if hasattr(w, "set_scale_max") and m.ram_total_gb > 0:
+                    w.set_scale_max(m.ram_total_gb)
+                w.update_val(m.ram_percent, f"{m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB",
+                             raw_value=m.ram_used_gb)
+            w = _t("cpu_power")
+            if w:
+                w.update_power(m.cpu_power_watts)
+            w = _t("igpu")
+            if w:
+                w.update_val(m.igpu_percent)
 
-        for ti, val in m.cpu_cores.items():
-            if ti in self.thread_widgets:
-                self.thread_widgets[ti].update_val(val)
+            for i, gm in enumerate(m.gpus):
+                w_total = _t(f"gpu_{i}_total")
+                if w_total:
+                    w_total.update_val(gm.gpu_total_percent)
+                w_3d = _t(f"gpu_{i}_3d")
+                if w_3d:
+                    w_3d.update_3d_compute(
+                        gm.gpu_3d_percent, gm.gpu_compute_percent)
+                w_copy = _t(f"gpu_{i}_copy")
+                if w_copy:
+                    w_copy.update_copy(gm.gpu_copy0_percent, gm.gpu_copy1_percent)
+                w_codec = _t(f"gpu_{i}_codec")
+                if w_codec:
+                    w_codec.update_codec(gm.gpu_codec_percent)
+                vp = (gm.gpu_vram_used_gb / gm.gpu_vram_total_gb * 100) if gm.gpu_vram_total_gb else 0
+                w_vram = _t(f"gpu_{i}_vram")
+                if w_vram:
+                    if hasattr(w_vram, "set_scale_max") and gm.gpu_vram_total_gb > 0:
+                        w_vram.set_scale_max(gm.gpu_vram_total_gb)
+                    w_vram.update_val(
+                        vp,
+                        f"{gm.gpu_vram_used_gb:.1f}/{gm.gpu_vram_total_gb:.0f} GB",
+                        raw_value=gm.gpu_vram_used_gb,
+                    )
+                w_power = _t(f"gpu_{i}_power")
+                if w_power:
+                    w_power.update_power(gm.gpu_power_watts)
+
+            for dm in m.drives:
+                w = _t(f"drive_{dm.key}")
+                if w:
+                    w.update_drive(dm.read_mbps, dm.write_mbps)
+
+            for ti, val in m.cpu_cores.items():
+                if ti in self.thread_widgets:
+                    self.thread_widgets[ti].update_val(val)
+        finally:
+            _CURRENT_FRAME_TS_MS = None
 
         # Batch update all sparklines once per frame instead of per-widget.
         # Global tiles AND per-thread CPU widgets both need this — the latter

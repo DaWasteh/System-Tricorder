@@ -68,23 +68,23 @@ def test_metric_defaults() -> None:
 
 
 def test_release_versions_are_synchronized() -> None:
-    assert tricorder.APP_VERSION == "2.8.0"
+    assert tricorder.APP_VERSION == "2.8.1"
     assert tricorder.CONFIG_VERSION == "1.0"
     root = Path(tricorder.__file__).parent
     version_info = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
     for expected in (
-        "filevers=(2, 8, 0, 0)",
-        "prodvers=(2, 8, 0, 0)",
-        "FileVersion', '2.8.0.0'",
-        "ProductVersion', '2.8.0.0'",
+        "filevers=(2, 8, 1, 0)",
+        "prodvers=(2, 8, 1, 0)",
+        "FileVersion', '2.8.1.0'",
+        "ProductVersion', '2.8.1.0'",
     ):
         assert expected in version_info
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-2.8.0-00ff88" in readme
-    assert "### v2.8.0" in readme
+    assert "version-2.8.1-00ff88" in readme
+    assert "### v2.8.1" in readme
     if os.name == "nt":
         assert tricorder._windows_file_version(
-            root / "dist" / "system_tricorder.exe") == (2, 8, 0, 0)
+            root / "dist" / "system_tricorder.exe") == (2, 8, 1, 0)
     release_builder = (root / ".github" / "scripts" / "build_release.py").read_text(
         encoding="utf-8")
     assert 'generated_spec_dir = build_dir / "generated-spec"' in release_builder
@@ -2285,4 +2285,150 @@ def test_pdh_luid_with_3d_hex_not_misclassified_and_pids_sum(
     assert gpu.gpu_copy0_percent == pytest.approx(12.0)
     assert gpu.gpu_vram_used_gb == pytest.approx(4.2)
     assert gpu.gpu_vram_total_gb == pytest.approx(16.0)
+
+
+def test_time_window_normalisation_and_log_series_peak_preservation() -> None:
+    assert tricorder._normalise_time_window("3s") == "3s"
+    assert tricorder._normalise_time_window("classic") == "3s"
+    assert tricorder._normalise_time_window("LOG") == "log"
+    assert tricorder._normalise_time_window("log_all") == "log"
+    assert tricorder._normalise_time_window("logarithmic") == "log"
+    assert tricorder._normalise_time_window("30s") == "30s"
+    assert tricorder._normalise_time_window("120s") == "120s"
+    assert tricorder._normalise_time_window("2m") == "120s"
+    assert tricorder._normalise_time_window("5m") == "5m"
+    assert tricorder._normalise_time_window("garbage") == "3s"
+    assert tricorder._normalise_time_window(None) == "3s"
+    assert tricorder._normalise_time_window(123) == "3s"
+
+    # Inject a single 98.5% spike early, then 5,000 idle samples (~166s @ 30Hz)
+    series = tricorder._LogTimeSeries(tier_cap=64)
+    base_ms = 1_000_000
+    for i in range(5_000):
+        val = 98.5 if i == 25 else 4.0
+        series.push(base_ms + i * 33, val)
+    # NaN / Inf values must never corrupt peak or latest
+    series.push(base_ms + 5_000 * 33, float("nan"))
+    series.push(base_ms + 5_001 * 33, float("inf"))
+
+    assert series.total_samples == 5_002
+    assert series.bucket_count() < 600
+    assert series.all_time_peak == pytest.approx(98.5)
+    assert series.span_secs() > 160.0
+
+    proj = series.project_antialiased(True, 30.0, 15.0, 6.0, 140)
+    assert len(proj.points) >= 16
+    assert proj.visible_peak == pytest.approx(98.5)
+    assert proj.has_compression is True
+    assert max(p[3] for p in proj.points) == pytest.approx(98.5)
+    assert proj.nearest(1.0) is not None
+    assert proj.nearest(0.0) is not None
+
+    # Inverse log mapping round-trip
+    for age in (0.0, 1.5, 6.0, 30.0, 120.0):
+        u = tricorder._log_age_to_u(age, 180.0, 6.0)
+        assert tricorder._u_to_log_age(u, 180.0, 6.0) == pytest.approx(age, abs=1e-3)
+
+    proj_lin = series.project_antialiased(False, 30.0, 15.0, 6.0, 140)
+    # The early spike (~164s ago) falls outside the 30s linear window
+    assert proj_lin.visible_peak < 10.0
+
+
+def test_sparkline_classic_and_log_modes_render_and_persist(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config_path = tmp_path / "layout.json"
+    monkeypatch.setattr(tricorder, "CONFIG_FILE", config_path)
+    prev_win = tricorder._ACTIVE_TIME_WINDOW
+    prev_theme = tricorder._ACTIVE_THEME
+
+    try:
+        # Exercise direct SparklineWidget rendering across modes & themes
+        spark = tricorder.SparklineWidget("#00d4ff", min_height=70)
+        spark.resize(260, 84)
+        base_ms = 500_000
+        for i in range(600):
+            v = 95.0 if i == 40 else (15.0 + (i % 10))
+            spark.add_value(v, ts_ms=base_ms + i * 33)
+
+        for theme in ("dark", "light"):
+            tricorder._set_active_theme(theme)
+            for mode in ("3s", "log", "30s", "120s", "5m"):
+                tricorder._set_active_time_window(mode)
+                spark._invalidate_view_mode()
+                pm = spark.grab()
+                assert not pm.isNull()
+                assert pm.width() == 260 and pm.height() == 84
+        spark.deleteLater()
+        qapp.processEvents()
+
+        # Verify OptionsDialog carries & returns time_window
+        dlg = tricorder.OptionsDialog(False, False, False, "normal", time_window="log")
+        assert dlg.time_window() == "log"
+        dlg.deleteLater()
+        qapp.processEvents()
+
+        # Verify TricorderDashboard header view switcher persists & restores
+        def fake_hardware(self: tricorder.TricorderDashboard) -> None:
+            self.c_physical = 4
+            self.c_logical = 8
+            self.num_sockets = 1
+            self.is_amd = False
+            self.is_hybrid = False
+            self.has_ht = True
+            self.p_cores = 0
+            self.e_cores = 0
+            self.p_threads = 8
+            self.e_threads = 0
+            self.p_logical = [[0, 1], [2, 3], [4, 5], [6, 7]]
+            self.e_logical = []
+            self.ram_type = "DDR5"
+            self.current_platform = "Windows"
+            self.detected_gpus = [("Test GPU", 16.0, "0x1234")]
+            self.has_igpu = False
+            self._drive_info = [("drive0", "C:")]
+
+        monkeypatch.setattr(tricorder.TricorderDashboard, "_analyze_hardware", fake_hardware)
+        monkeypatch.setattr(tricorder.HardwareMonitorThread, "start", lambda _self: None)
+        monkeypatch.setattr(tricorder.HardwareMonitorThread, "stop", lambda _self: None)
+
+        tricorder._set_active_time_window("3s")
+        dash = tricorder.TricorderDashboard()
+        try:
+            assert dash._time_window == "3s"
+            assert dash._view_combo.currentData() == "3s"
+            dash.resize(1350, 860)
+            dash.show()
+            qapp.processEvents()
+
+            log_idx = dash._view_combo.findData("log")
+            assert log_idx >= 0
+            dash._view_combo.setCurrentIndex(log_idx)
+            qapp.processEvents()
+            assert dash._time_window == "log"
+            assert tricorder._ACTIVE_TIME_WINDOW == "log"
+            assert dash._log_span_lbl.isVisible()
+
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            assert saved["time_window"] == "log"
+        finally:
+            dash.close()
+            dash.deleteLater()
+            qapp.processEvents()
+
+        # Re-open dashboard and verify saved Log mode is restored
+        tricorder._set_active_time_window("3s")
+        dash2 = tricorder.TricorderDashboard()
+        try:
+            assert dash2._time_window == "log"
+            assert dash2._view_combo.currentData() == "log"
+            assert tricorder._ACTIVE_TIME_WINDOW == "log"
+        finally:
+            dash2.close()
+            dash2.deleteLater()
+            qapp.processEvents()
+    finally:
+        tricorder._set_active_time_window(prev_win)
+        tricorder._set_active_theme(prev_theme)
+
 

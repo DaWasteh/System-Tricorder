@@ -2,7 +2,7 @@
 
 > Real-time hardware monitoring dashboard for Windows, macOS, and Linux — 30 FPS, Light/Dark mode, system tray, cross-platform autostart, and a freely customisable tile layout.
 
-![Version](https://img.shields.io/badge/version-2.7.9-00ff88?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.8.0-00ff88?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -58,7 +58,7 @@ Click **⚙ Optionen** in the toolbar (or right-click the tray icon → **Option
   - **Maximiert** (`--start-maximized`) — starts maximized
   - **Minimiert** (`--start-minimized`) — starts directly in the system tray if tray minimization is enabled, otherwise starts minimized in the taskbar
 
-Supported startup flags: `--start-normal`, `--start-maximized` (`--maximized`), `--start-minimized` (`--minimized`), and `--start-tray`.
+Supported startup flags: `--start-normal`, `--start-maximized` (`--maximized`), `--start-minimized` (`--minimized`), `--start-tray`, `--delay <secs>` (`0..=600`), `--install-autostart`, and `--uninstall-autostart`.
 
 ## 🎛️ Customising the Layout
 
@@ -145,6 +145,12 @@ Core algorithmic and transactional logic — tile layout & migration, standalone
 End-user packages and `requirements.txt` do not depend on Lean 4. See [`formal/README.md`](formal/README.md) for local build instructions and Trusted Computing Base (TCB) boundaries.
 
 ## 📋 Changelog
+
+### v2.8.0
+
+- **Fixed Wrong GPU VRAM on Multi-GPU + Intel iGPU Systems (e.g. RX 9070 XT showing 27 GB instead of 16 GB)** — `_windows_detect_dgpus()` now resolves dedicated VRAM from authoritative DXGI `IDXGIAdapter1::GetDesc1()` (`DedicatedVideoMemory`) matched by PCI DeviceId/name first, filters virtual adapters and integrated GPUs out of the Registry `qwMemorySize` fallback (recent Intel iGPU drivers write 27+ GB of shared RAM there), handles signed 32-bit COM `AdapterRAM` overflow, sorts discrete GPUs deterministically by actual VRAM descending, falls back directly to DXGI when WMI is unavailable, and avoids spawning a phantom `"GPU"` tile on iGPU-only Windows laptops
+- **Parity Sync with RustyTrace Integrated Tricorder** — fixed Windows PDH GPU engine `'3d'` hex-LUID substring bug (now splits strictly on `engtype_`), aligned multi-PID/multi-engine aggregation with Windows Task Manager (sum PIDs per engine capped at 100%, max across distinct engines), skipped iGPU LUID when merging VRAM cache and refreshed it on TDR, excluded TCC GPUs from WDDM NVML binding, fixed 3-tier hybrid CPU topology (`eff < max_eff` keeps E + LP-E cores) plus `GetSystemCpuSetInformation` cross-check, Linux Intel hybrid PMU masks, multi-socket keying & true non-adjacent HT/SMT sibling pairing, switched Linux `fdinfo` to `time.monotonic()` with `TB`/`TiB` parsing, added numeric Windows drive sorting and DDR3/LPDDR4/LPDDR5 detection
+- **UX, Power Saving & Hover Tooltips** — paused background telemetry & sensor pollers while hidden in the system tray, added interactive sparkline hover crosshair tooltips showing exact raw values (`%`, `W`, `GB`, `MB/s`), improved Lightmode contrast for factory sparklines (preserving exact user-entered HEX colors), added `--delay <secs>` (`0..=600`) & `--install-autostart`/`--uninstall-autostart` CLI support + Options spinbox, persisted collapsed section states (`global_collapsed` / `cpu_collapsed`), added off-screen monitor restore guard, added row-break/hide actions to edit-mode tile context menu, added Select All/None + scroll + count badge to Add Tiles, added "Reset all custom tile colors" in Options, and fixed `RowDropZone` hover `+` color & redundant `GPUCodecTile` label update
 
 ### v2.7.9
 

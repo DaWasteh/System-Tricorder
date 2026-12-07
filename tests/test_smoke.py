@@ -68,23 +68,23 @@ def test_metric_defaults() -> None:
 
 
 def test_release_versions_are_synchronized() -> None:
-    assert tricorder.APP_VERSION == "2.7.9"
+    assert tricorder.APP_VERSION == "2.8.0"
     assert tricorder.CONFIG_VERSION == "1.0"
     root = Path(tricorder.__file__).parent
     version_info = (root / "assets" / "version_info.txt").read_text(encoding="utf-8")
     for expected in (
-        "filevers=(2, 7, 9, 0)",
-        "prodvers=(2, 7, 9, 0)",
-        "FileVersion', '2.7.9.0'",
-        "ProductVersion', '2.7.9.0'",
+        "filevers=(2, 8, 0, 0)",
+        "prodvers=(2, 8, 0, 0)",
+        "FileVersion', '2.8.0.0'",
+        "ProductVersion', '2.8.0.0'",
     ):
         assert expected in version_info
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-2.7.9-00ff88" in readme
-    assert "### v2.7.9" in readme
+    assert "version-2.8.0-00ff88" in readme
+    assert "### v2.8.0" in readme
     if os.name == "nt":
         assert tricorder._windows_file_version(
-            root / "dist" / "system_tricorder.exe") == (2, 7, 9, 0)
+            root / "dist" / "system_tricorder.exe") == (2, 8, 0, 0)
     release_builder = (root / ".github" / "scripts" / "build_release.py").read_text(
         encoding="utf-8")
     assert 'generated_spec_dir = build_dir / "generated-spec"' in release_builder
@@ -2080,3 +2080,209 @@ def test_updater_guards_backup_deletion_and_resilient_source_rollback(
     # must still be rolled back and never left unrolled.
     assert (install / "system_tricorder.py").read_bytes() == before["system_tricorder.py"]
     assert (install / "assets" / "SystemTricorder.png").read_bytes() == before["assets/SystemTricorder.png"]
+
+
+def test_windows_detect_dgpus_ignores_intel_igpu_shared_vram_and_uses_dxgi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exact reproduction of Intel iGPU driver reporting 27 GB shared RAM in Registry
+    # alongside AMD Radeon AI PRO R9700 (32 GB) and AMD Radeon RX 9070 XT (16 GB).
+    dxgi = {
+        "luid_0x00000000_0x00016b0a": ("0x7550", 15.809112548828125, "AMD Radeon RX 9070 XT"),
+        "luid_0x00000000_0x000194d4": ("0x7551", 31.715484619140625, "AMD Radeon AI PRO R9700"),
+        "luid_0x00000000_0x000190e9": ("0x7D67", 0.125, "Intel(R) Graphics"),
+    }
+    monkeypatch.setattr(tricorder, "get_dxgi_adapter_map", lambda: dxgi)
+    monkeypatch.setattr(
+        tricorder,
+        "_read_registry_gpu_vram_entries",
+        lambda: [
+            ("0x7550", "AMD Radeon RX 9070 XT", 16.0),
+            ("0x7551", "AMD Radeon AI PRO R9700", 32.0),
+        ],
+    )
+    monkeypatch.setattr(
+        tricorder,
+        "get_wmi_gpu_list",
+        lambda dxgi_map=None: [
+            # Intentionally place RX 9070 XT first to verify deterministic VRAM sort
+            ("AMD Radeon RX 9070 XT", False, 15.809, r"PCI\VEN_1002&DEV_7550\0"),
+            ("AMD Radeon AI PRO R9700", False, 31.715, r"PCI\VEN_1002&DEV_7551\0"),
+            ("Intel(R) Graphics", True, 0.125, r"PCI\VEN_8086&DEV_7D67\0"),
+        ],
+    )
+    monkeypatch.setattr(tricorder, "_nvml_tcc_gpus", lambda: [])
+
+    dgpus, has_igpu = tricorder._windows_detect_dgpus()
+    assert has_igpu is True
+    assert dgpus == [
+        ("AMD Radeon AI PRO R9700", 32.0, "0x7551"),
+        ("AMD Radeon RX 9070 XT", 16.0, "0x7550"),
+    ]
+
+
+def test_registry_gpu_vram_filters_intel_igpu_and_virtual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    subkeys = {
+        "0000": {
+            "DriverDesc": "Intel(R) Graphics",
+            "MatchingDeviceId": r"PCI\VEN_8086&DEV_7D67",
+            "HardwareInformation.qwMemorySize": 28991029248,  # 27.0 GiB shared RAM!
+        },
+        "0001": {
+            "DriverDesc": "AMD Radeon RX 9070 XT",
+            "MatchingDeviceId": r"PCI\VEN_1002&DEV_7550&SUBSYS_24241458&REV_C0",
+            "HardwareInformation.qwMemorySize": 17095983104,  # 15.92 GiB
+        },
+        "0002": {
+            "DriverDesc": "AMD Radeon AI PRO R9700",
+            "MatchingDeviceId": r"PCI\VEN_1002&DEV_7551&SUBSYS_242F1458&REV_C0",
+            "HardwareInformation.qwMemorySize": 34208743424,  # 31.86 GiB
+        },
+        "0003": {
+            "DriverDesc": "Parsec Virtual Display Adapter",
+            "MatchingDeviceId": r"ROOT\PARSEC",
+            "HardwareInformation.qwMemorySize": 16 * (1024 ** 3),
+        },
+    }
+
+    class FakeKey:
+        def __init__(self, data=None):
+            self._data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class FakeWinReg:
+        HKEY_LOCAL_MACHINE = object()
+
+        @staticmethod
+        def OpenKey(parent, name):
+            if parent is FakeWinReg.HKEY_LOCAL_MACHINE:
+                return FakeKey(subkeys)
+            if name in subkeys:
+                return FakeKey(subkeys[name])
+            raise OSError("missing")
+
+        @staticmethod
+        def QueryValueEx(key, name):
+            if name not in key._data:
+                raise FileNotFoundError(name)
+            return key._data[name], 0
+
+    monkeypatch.setattr(tricorder, "winreg", FakeWinReg)
+    entries = tricorder._read_registry_gpu_vram_entries()
+    assert sorted(entries) == [
+        ("0x7550", "AMD Radeon RX 9070 XT", 16.0),
+        ("0x7551", "AMD Radeon AI PRO R9700", 32.0),
+    ]
+    assert tricorder.get_registry_gpu_vrams() == [32.0, 16.0]
+
+
+def test_windows_detect_dgpus_igpu_only_adds_no_dummy_tile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        tricorder, "get_dxgi_adapter_map",
+        lambda: {"luid_0x00000000_0x00000001": ("0x7D67", 0.125, "Intel(R) Graphics")},
+    )
+    monkeypatch.setattr(tricorder, "_read_registry_gpu_vram_entries", lambda: [])
+    monkeypatch.setattr(tricorder, "get_wmi_gpu_list", lambda dxgi_map=None: [])
+    monkeypatch.setattr(tricorder, "_nvml_tcc_gpus", lambda: [])
+
+    dgpus, has_igpu = tricorder._windows_detect_dgpus()
+    assert has_igpu is True
+    assert dgpus == []
+
+
+def test_round_vram_gb_and_igpu_classification_edge_cases() -> None:
+    assert tricorder._round_vram_gb(15.809) == 16.0
+    assert tricorder._round_vram_gb(31.715) == 32.0
+    assert tricorder._round_vram_gb(15.4) == 16.0
+    assert tricorder._round_vram_gb(16.01) == 16.0
+    assert tricorder._round_vram_gb(0.125) == 0.0
+    # Ryzen APU with >= 2 GB BIOS UMA framebuffer stays classified as iGPU
+    assert tricorder._classify_windows_igpu("AMD Radeon(TM) Graphics", 0x1002, "0x164E", 4.0) is True
+    assert tricorder._classify_windows_igpu("AMD Radeon RX 9070 XT", 0x1002, "0x7550", 15.8) is False
+    assert tricorder._classify_windows_igpu("Intel(R) Graphics", 0x8086, "0x7D67", 0.125) is True
+    assert tricorder._classify_windows_igpu("Intel(R) Arc(TM) B580 Graphics", 0x8086, "0xE20B", 12.0) is False
+
+
+def test_autostart_delay_and_fdinfo_tb_units() -> None:
+    assert tricorder._parse_startup_delay_arg(["--delay", "15"]) == 15
+    assert tricorder._parse_startup_delay_arg(["--delay=9999"]) == 600
+    assert tricorder._parse_startup_delay_arg(["--delay", "10", "--delay=25"]) == 25
+    cmd = tricorder._autostart_command(
+        "minimized", delay_secs=12, system_name="Windows", frozen=True,
+        executable="C:/Apps/SystemTricorder.exe",
+    )
+    assert cmd[-3:] == ["--delay", "12", "--start-minimized"]
+    assert tricorder._LinuxDrmFdinfoSampler._mem_to_gb("1", "TiB") == pytest.approx(1024.0)
+
+
+def test_pdh_luid_with_3d_hex_not_misclassified_and_pids_sum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tricorder.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(tricorder, "NVML_AVAILABLE", False)
+    luid = "luid_0x00000000_0x0003d123"
+    igpu = "luid_0x00000000_0x000190e9"
+    monkeypatch.setattr(
+        tricorder,
+        "get_dxgi_adapter_map",
+        lambda: {
+            luid: ("0x7550", 15.8, "AMD Radeon RX 9070 XT"),
+            igpu: ("0x7D67", 0.125, "Intel(R) Graphics"),
+        },
+    )
+    monitor = tricorder.HardwareMonitorThread(
+        drive_info=[], dgpu_info=[("AMD Radeon RX 9070 XT", 16.0, "0x7550")],
+    )
+
+    class FakePdh:
+        ok = True
+
+        @staticmethod
+        def sample():
+            return [
+                (f"pid_100_{luid}_phys_0_eng_2_engtype_compute_0", 30.0),
+                (f"pid_200_{luid}_phys_0_eng_2_engtype_compute_0", 25.0),
+                (f"pid_300_{luid}_phys_0_eng_5_engtype_copy", 12.0),
+                (f"pid_400_{igpu}_phys_0_eng_0_engtype_3d", 44.0),
+            ]
+
+        @staticmethod
+        def close():
+            pass
+
+    monkeypatch.setattr(tricorder, "_PdhGpuSampler", lambda: FakePdh())
+    monkeypatch.setattr(monitor, "_start_windows_pollers", lambda: None)
+    monkeypatch.setattr(monitor, "_close_windows_samplers", lambda: None)
+    monkeypatch.setattr(
+        monitor, "_latest_poll",
+        lambda name, _age=None: {luid: 4.2, igpu: 0.1} if name == "vram" else None,
+    )
+
+    def stop_after_one(metrics):
+        monitor._latest = metrics
+        monitor._running = False
+
+    monkeypatch.setattr(monitor, "_publish", stop_after_one)
+    monkeypatch.setattr(tricorder.time, "sleep", lambda _s: None)
+    monitor._running = True
+    monitor._run_windows()
+
+    assert monitor._latest is not None
+    assert monitor._latest.igpu_percent == pytest.approx(44.0)
+    assert len(monitor._latest.gpus) == 1
+    gpu = monitor._latest.gpus[0]
+    assert gpu.gpu_3d_percent == pytest.approx(0.0)
+    assert gpu.gpu_compute_percent == pytest.approx(55.0)
+    assert gpu.gpu_copy0_percent == pytest.approx(12.0)
+    assert gpu.gpu_vram_used_gb == pytest.approx(4.2)
+    assert gpu.gpu_vram_total_gb == pytest.approx(16.0)
+

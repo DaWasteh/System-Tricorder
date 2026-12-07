@@ -101,7 +101,7 @@ from PyQt6.QtWidgets import (                                       # type: igno
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLayout,
     QLabel, QFrame, QGridLayout, QSizePolicy, QPushButton, QComboBox,
     QScrollArea, QDialog, QCheckBox, QDialogButtonBox, QMessageBox,
-    QColorDialog, QMenu, QSystemTrayIcon,
+    QColorDialog, QMenu, QSystemTrayIcon, QSpinBox, QToolTip,
 )
 from PyQt6.QtCore  import (  # type: ignore
     Qt, QEvent, QTimer, pyqtSignal, QThread, QMimeData, QPoint, QSize, QByteArray,
@@ -142,7 +142,7 @@ except ImportError:
 # ── Layout / window config ────────────────────────────────────────────────────
 CONFIG_FILE = Path.home() / ".tricorder_layout.json"
 CONFIG_VERSION = "1.0"
-APP_VERSION = "2.7.9"
+APP_VERSION = "2.8.0"
 GITHUB_REPO = "DaWasteh/System-Tricorder"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}.git"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -226,6 +226,22 @@ def _set_active_theme(theme: str) -> str:
 
 def _theme_color(name: str) -> str:
     return _THEME_PAINT_COLORS[_ACTIVE_THEME][name]
+
+
+def _themed_graph_color(color: QColor, *, protected: bool = False) -> QColor:
+    """Return a theme-legible sparkline stroke colour without mutating stored user hex."""
+    if _ACTIVE_THEME != "light" or protected:
+        return color
+    key = color.name().lower()
+    mapped = _LIGHT_STYLE_REPLACEMENTS.get(key)
+    if mapped:
+        return QColor(mapped)
+    # Darken very bright factory accents on light graph backgrounds so WCAG readability holds.
+    r, g, b = color.red() / 255.0, color.green() / 255.0, color.blue() / 255.0
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if luma > 0.58:
+        return color.darker(155)
+    return color
 
 
 def _themed_css(css: str, protected_colors: Tuple[str, ...] = ()) -> str:
@@ -445,6 +461,7 @@ def _sanitise_config(
 
 # ── System-tray & cross-platform autostart helpers ────────────────────────────
 _AUTOSTART_MODES = ("normal", "maximized", "minimized")
+_MAX_AUTOSTART_DELAY_SECS = 600
 _WINDOWS_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _WINDOWS_RUN_VALUE_NAME = "SystemTricorder"
 _LINUX_AUTOSTART_FILENAME = "system-tricorder.desktop"
@@ -455,6 +472,44 @@ _DESKTOP_EXEC_SPECIAL = set(' \t\n"\'\\><~|&;$*?#()`')
 def _normalise_autostart_mode(value: Any) -> str:
     mode = str(value).strip().lower()
     return mode if mode in _AUTOSTART_MODES else "normal"
+
+
+def _normalise_autostart_delay(value: Any) -> int:
+    """Clamp autostart launch delay (seconds) to ``0..=_MAX_AUTOSTART_DELAY_SECS``."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    parsed: Optional[int] = None
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and math.isfinite(value):
+        parsed = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[+-]?\d+", text):
+            parsed = int(text)
+    if parsed is None:
+        return 0
+    return max(0, min(parsed, _MAX_AUTOSTART_DELAY_SECS))
+
+
+def _parse_startup_delay_arg(argv: List[str]) -> int:
+    """Parse ``--delay <seconds>`` or ``--delay=<seconds>`` (last matching flag wins)."""
+    delay = 0
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--delay" and i + 1 < len(argv):
+            raw = argv[i + 1].strip()
+            if re.fullmatch(r"\d+", raw):
+                delay = min(int(raw), _MAX_AUTOSTART_DELAY_SECS)
+            i += 2
+            continue
+        if arg.startswith("--delay="):
+            raw = arg.split("=", 1)[1].strip()
+            if re.fullmatch(r"\d+", raw):
+                delay = min(int(raw), _MAX_AUTOSTART_DELAY_SECS)
+        i += 1
+    return delay
 
 
 def _parse_startup_mode_arg(argv: List[str]) -> Optional[str]:
@@ -493,6 +548,7 @@ def _system_tray_available() -> bool:
 def _autostart_command(
     mode: str = "normal",
     *,
+    delay_secs: int = 0,
     system_name: Optional[str] = None,
     frozen: Optional[bool] = None,
     executable: Optional[str] = None,
@@ -500,6 +556,7 @@ def _autostart_command(
 ) -> List[str]:
     """Build the argv command used by OS autostart entries."""
     normalised = _normalise_autostart_mode(mode)
+    clamped_delay = _normalise_autostart_delay(delay_secs)
     current = system_name or platform.system()
     is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
     exe = Path(executable or sys.executable).resolve()
@@ -514,6 +571,8 @@ def _autostart_command(
         target_script = (script_path or Path(__file__)).resolve()
         cmd = [str(exe), str(target_script)]
 
+    if clamped_delay > 0:
+        cmd.extend(["--delay", str(clamped_delay)])
     if normalised == "minimized":
         cmd.append("--start-minimized")
     elif normalised == "maximized":
@@ -583,18 +642,20 @@ def _set_os_autostart(
     enabled: bool,
     mode: str = "normal",
     *,
+    delay_secs: int = 0,
     system_name: Optional[str] = None,
 ) -> None:
     """Register or remove the per-user login autostart entry on Windows/Linux/macOS."""
     current = system_name or platform.system()
     normalised = _normalise_autostart_mode(mode)
+    clamped_delay = _normalise_autostart_delay(delay_secs)
 
     if current == "Windows":
         if not WINREG_AVAILABLE or winreg is None:
             raise RuntimeError("Windows Registry (winreg) ist nicht verfügbar.")
         if enabled:
             cmd_line = subprocess.list2cmdline(
-                _autostart_command(normalised, system_name="Windows"))
+                _autostart_command(normalised, delay_secs=clamped_delay, system_name="Windows"))
             with winreg.CreateKeyEx(
                 winreg.HKEY_CURRENT_USER,
                 _WINDOWS_RUN_REG_PATH,
@@ -619,7 +680,7 @@ def _set_os_autostart(
             target.parent.mkdir(parents=True, exist_ok=True)
             icon = _resource_path("assets/SystemTricorder.png")
             content = _build_linux_autostart_desktop(
-                _autostart_command(normalised, system_name="Linux"),
+                _autostart_command(normalised, delay_secs=clamped_delay, system_name="Linux"),
                 icon if icon.is_file() else None,
             )
             tmp = target.with_suffix(".tmp")
@@ -634,7 +695,7 @@ def _set_os_autostart(
         if enabled:
             target.parent.mkdir(parents=True, exist_ok=True)
             payload = _build_macos_launch_agent_plist(
-                _autostart_command(normalised, system_name="Darwin"))
+                _autostart_command(normalised, delay_secs=clamped_delay, system_name="Darwin"))
             tmp = target.with_suffix(".tmp")
             tmp.write_bytes(payload)
             tmp.replace(target)
@@ -1106,6 +1167,8 @@ class _LinuxDrmFdinfoSampler:
             n *= 1024 ** 2
         elif u in ("gb", "gib"):
             n *= 1024 ** 3
+        elif u in ("tb", "tib"):
+            n *= 1024 ** 4
         return n / (1024 ** 3)
 
     @staticmethod
@@ -1121,8 +1184,8 @@ class _LinuxDrmFdinfoSampler:
             return "codec"
         return None
 
-    def sample(self, min_interval: float = 0.20) -> Dict[str, dict]:
-        now = time.time()
+    def sample(self, min_interval: float = 0.20, now: Optional[float] = None) -> Dict[str, dict]:
+        now = time.monotonic() if now is None else now
         if now - self._cache_t < min_interval:
             return self._cache
 
@@ -1184,54 +1247,152 @@ class _LinuxDrmFdinfoSampler:
 # HARDWARE DETECTION HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def get_registry_gpu_vrams() -> List[float]:
-    """Returns sorted-descending list of real GPU VRAM sizes (GB) from Registry."""
-    vrams: List[float] = []
+def _round_vram_gb(vram_gb: float) -> float:
+    """Round reported dedicated VRAM (GiB) up to the nominal hardware capacity.
+
+    Firmware/WDDM typically reserves ~100–350 MiB (e.g. 15.81 GiB for 16 GB,
+    31.72 GiB for 32 GB, 47.4 GiB for 48 GB), while tiny float overshoot like
+    16.01 GiB should stay at 16 GB rather than jumping to 17 GB.
+    """
+    if not math.isfinite(vram_gb) or vram_gb < 0.5:
+        return 0.0
+    return float(max(1, math.ceil(vram_gb - 0.05)))
+
+
+def _norm_gpu_name(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "").strip().lower())
+
+
+def _extract_pci_vendor_dev(text: str) -> Tuple[Optional[int], str]:
+    """Extract ``(vendor_id, '0xXXXX')`` from a Windows PNP / MatchingDeviceId string."""
+    low = (text or "").lower()
+    vm = re.search(r"ven_([0-9a-f]{4})", low)
+    dm = re.search(r"dev_([0-9a-f]{4})", low)
+    vendor = int(vm.group(1), 16) if vm else None
+    dev_id = f"0x{dm.group(1).upper()}" if dm else ""
+    return vendor, dev_id
+
+
+def _classify_windows_igpu(
+    name: str,
+    vendor_id: Optional[int],
+    dev_id: str,
+    dxgi_vram_gb: float = 0.0,
+) -> bool:
+    """Classify a Windows GPU adapter as integrated (iGPU) vs discrete (dGPU).
+
+    Checks known AMD APU device IDs *before* VRAM size so Ryzen APUs with
+    >= 2 GB BIOS UMA carved out stay classified as iGPUs.  For Intel, DXGI
+    dedicated VRAM >= 2 GB is the primary discrete Arc signal (iGPUs carve out
+    ~128 MB dedicated even when newer drivers write 27+ GB shared memory into
+    Registry ``HardwareInformation.qwMemorySize``!).
+    """
+    nl = _norm_gpu_name(name)
+    dev_hex = dev_id.lower().replace("0x", "")
+    is_amd = (
+        vendor_id in (0x1002, 0x1022)
+        or (vendor_id is None and ("amd" in nl or "advanced micro devices" in nl or "radeon" in nl))
+    )
+    is_intel = vendor_id == 0x8086 or (vendor_id is None and "intel" in nl)
+    if vendor_id == 0x10DE:
+        return False
+    if is_amd:
+        if dev_hex in _AMD_IGPU_DEV_IDS:
+            return True
+        if any(m in nl for m in ("rx ", "radeon rx", "radeon pro", "ai pro",
+                                 "instinct", "firepro")):
+            return False
+        if re.search(r"\bradeon\s+pro\s+w[6-9]\d{3}\b", nl):
+            return False
+        if dxgi_vram_gb >= 2.0:
+            return False
+        return "radeon(tm) graphics" in nl or "radeon graphics" in nl or "vega" in nl
+    if is_intel:
+        is_arc_dgpu = dxgi_vram_gb >= 2.0 or any(m in nl for m in _ARC_DMODEL)
+        return not is_arc_dgpu
+    return False
+
+
+def _read_registry_gpu_vram_entries() -> List[Tuple[str, str, float]]:
+    """Read discrete GPU ``(dev_id_hex, driver_desc, vram_gb)`` rows from Registry.
+
+    Skips virtual/software adapters and integrated GPUs (for example Intel
+    drivers >= 32.0.101.x report 27+ GB shared memory in
+    ``HardwareInformation.qwMemorySize`` for integrated ``Intel(R) Graphics``).
+    """
+    entries: List[Tuple[str, str, float]] = []
     if winreg is None:
-        return [8.0]
+        return entries
     try:
         base = r"SYSTEM\CurrentControlSet\Control\Class\{4D36E968-E325-11CE-BFC1-08002BE10318}"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as key:
-            for i in range(30):
+            for i in range(64):
                 try:
                     with winreg.OpenKey(key, f"{i:04d}") as sub:
+                        desc = ""
+                        matching_id = ""
+                        for field, target in (("DriverDesc", "desc"), ("MatchingDeviceId", "mid")):
+                            try:
+                                raw_s, _ = winreg.QueryValueEx(sub, field)
+                                if isinstance(raw_s, str):
+                                    if target == "desc":
+                                        desc = raw_s.strip()
+                                    else:
+                                        matching_id = raw_s.strip()
+                            except OSError:
+                                pass
+                        nl = _norm_gpu_name(desc)
+                        if nl and any(v in nl for v in _VIRTUAL_NAMES):
+                            continue
+                        vendor_id, dev_id = _extract_pci_vendor_dev(matching_id)
+                        # Pass dxgi_vram_gb=0.0 here: Registry qwMemorySize for Intel iGPUs
+                        # can contain tens of GB of *shared* RAM, never use it to promote iGPU->dGPU.
+                        if (desc or dev_id) and _classify_windows_igpu(desc, vendor_id, dev_id, 0.0):
+                            continue
                         best = 0.0
                         for val in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
                             try:
                                 d, _ = winreg.QueryValueEx(sub, val)
                                 raw = int.from_bytes(d, 'little') if isinstance(d, bytes) else int(d)
+                                if raw < 0:
+                                    raw &= 0xFFFFFFFF
                                 best = max(best, raw / (1024 ** 3))
-                            except FileNotFoundError:
+                            except (FileNotFoundError, OSError, TypeError, ValueError):
                                 pass
-                        if best >= 1.0:
-                            vrams.append(float(math.ceil(best)))
+                        rounded = _round_vram_gb(best)
+                        if rounded >= 1.0:
+                            entries.append((dev_id, desc, rounded))
                 except OSError:
                     pass
     except Exception:
         pass
+    return entries
+
+
+def get_registry_gpu_vrams() -> List[float]:
+    """Returns sorted-descending list of real discrete GPU VRAM sizes (GB) from Registry."""
+    vrams = [vram for _, _, vram in _read_registry_gpu_vram_entries()]
     vrams.sort(reverse=True)
     return vrams if vrams else [8.0]
 
 
 def get_dxgi_adapter_map() -> Dict[str, Tuple[str, float, str]]:
     """
-    Enumerate GPU adapters via DXGI and return a mapping:
+    Enumerate hardware GPU adapters via DXGI and return a mapping:
         luid_string -> (device_id_hex, dedicated_vram_gb, description)
 
-    The LUID string is formatted to match the LUID that appears verbatim in the
-    Windows GPU performance-counter names, e.g. "luid_0x00000000_0x0001c2e3".
-    DXGI is the authoritative source here: every adapter's kernel LUID is the
-    same one the perf counters use, and DXGI_ADAPTER_DESC also carries the PCI
-    DeviceId and the human-readable Description -- so this lets us bind a
-    perf-counter LUID directly to a physical GPU (and tell the iGPU apart from
-    dGPUs by name) instead of guessing by VRAM size.
+    Uses ``CreateDXGIFactory1`` / ``EnumAdapters1`` so software adapters
+    (``DXGI_ADAPTER_FLAG_SOFTWARE``, e.g. Microsoft Basic Render Driver) are
+    excluded, falling back to ``CreateDXGIFactory`` if needed.  DXGI is the
+    authoritative source for both kernel LUIDs and dedicated VRAM (unlike
+    Registry ``qwMemorySize``, which Intel iGPU drivers populate with shared
+    system memory).
 
     Returns {} on any failure (non-Windows, no DXGI, etc.); callers degrade
     gracefully when the map is empty.
     """
     result: Dict[str, Tuple[str, float, str]] = {}
     try:
-        import ctypes
         from ctypes import POINTER, byref, c_void_p
 
         class _GUID(ctypes.Structure):
@@ -1243,6 +1404,20 @@ def get_dxgi_adapter_map() -> Dict[str, Tuple[str, float, str]]:
         class _LUID(ctypes.Structure):          # NB: LowPart precedes HighPart
             _fields_ = [("LowPart", ctypes.c_uint32),
                         ("HighPart", ctypes.c_int32)]
+
+        class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", _LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
 
         class _DXGI_ADAPTER_DESC(ctypes.Structure):
             _fields_ = [
@@ -1257,14 +1432,23 @@ def get_dxgi_adapter_map() -> Dict[str, Tuple[str, float, str]]:
                 ("AdapterLuid", _LUID),
             ]
 
-        # IID_IDXGIFactory {7b7166ec-21c7-44ae-b21a-c9ae321ae369}
-        iid = _GUID(0x7b7166ec, 0x21c7, 0x44ae,
-                    (ctypes.c_ubyte * 8)(0xb2, 0x1a, 0xc9, 0xae,
-                                         0x32, 0x1a, 0xe3, 0x69))
+        # IID_IDXGIFactory1 {770aae78-f26f-4dba-a829-253c83d1b387}
+        iid1 = _GUID(0x770aae78, 0xf26f, 0x4dba,
+                     (ctypes.c_ubyte * 8)(0xa8, 0x29, 0x25, 0x3c,
+                                          0x83, 0xd1, 0xb3, 0x87))
+        # IID_IDXGIFactory  {7b7166ec-21c7-44ae-b21a-c9ae321ae369}
+        iid0 = _GUID(0x7b7166ec, 0x21c7, 0x44ae,
+                     (ctypes.c_ubyte * 8)(0xb2, 0x1a, 0xc9, 0xae,
+                                          0x32, 0x1a, 0xe3, 0x69))
 
         dxgi = ctypes.WinDLL("dxgi")            # type: ignore[attr-defined]
         factory = c_void_p()
-        if dxgi.CreateDXGIFactory(byref(iid), byref(factory)) != 0 or not factory:
+        use_v1 = False
+        if (hasattr(dxgi, "CreateDXGIFactory1")
+                and dxgi.CreateDXGIFactory1(byref(iid1), byref(factory)) == 0
+                and factory):
+            use_v1 = True
+        elif dxgi.CreateDXGIFactory(byref(iid0), byref(factory)) != 0 or not factory:
             return {}
 
         def _method(obj: c_void_p, index: int, restype, argtypes):
@@ -1272,30 +1456,50 @@ def get_dxgi_adapter_map() -> Dict[str, Tuple[str, float, str]]:
             fn   = ctypes.cast(vtbl, POINTER(c_void_p))[index]
             return ctypes.WINFUNCTYPE(restype, *argtypes)(fn)   # type: ignore[attr-defined]
 
-        # IDXGIFactory vtable: 2=Release, 7=EnumAdapters
-        enum_adapters   = _method(factory, 7, ctypes.c_long,
+        # IDXGIFactory: 2=Release, 7=EnumAdapters; IDXGIFactory1: 12=EnumAdapters1
+        enum_idx = 12 if use_v1 else 7
+        enum_adapters   = _method(factory, enum_idx, ctypes.c_long,
                                   [c_void_p, ctypes.c_uint32, POINTER(c_void_p)])
         factory_release = _method(factory, 2, ctypes.c_ulong, [c_void_p])
 
+        DXGI_ADAPTER_FLAG_SOFTWARE = 2
         i = 0
         while True:
             adapter = c_void_p()
             if enum_adapters(factory, i, byref(adapter)) != 0 or not adapter:
                 break
             try:
-                # IDXGIAdapter vtable: 2=Release, 8=GetDesc
-                get_desc        = _method(adapter, 8, ctypes.c_long,
-                                          [c_void_p, POINTER(_DXGI_ADAPTER_DESC)])
                 adapter_release = _method(adapter, 2, ctypes.c_ulong, [c_void_p])
-                desc = _DXGI_ADAPTER_DESC()
-                if get_desc(adapter, byref(desc)) == 0:
-                    high = desc.AdapterLuid.HighPart & 0xFFFFFFFF
-                    low  = desc.AdapterLuid.LowPart  & 0xFFFFFFFF
-                    luid_str = f"luid_0x{high:08x}_0x{low:08x}"
-                    dev_id   = f"0x{desc.DeviceId:04X}"
-                    vram_gb  = desc.DedicatedVideoMemory / (1024 ** 3)
-                    name     = (desc.Description or "").strip()
-                    result[luid_str] = (dev_id, vram_gb, name)
+                if use_v1:
+                    # IDXGIAdapter1 vtable: 10=GetDesc1
+                    get_desc1 = _method(adapter, 10, ctypes.c_long,
+                                        [c_void_p, POINTER(_DXGI_ADAPTER_DESC1)])
+                    desc1 = _DXGI_ADAPTER_DESC1()
+                    if get_desc1(adapter, byref(desc1)) == 0:
+                        name = (desc1.Description or "").strip()
+                        if ((desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0
+                                and name
+                                and not any(v in name.lower() for v in _VIRTUAL_NAMES)):
+                            high = desc1.AdapterLuid.HighPart & 0xFFFFFFFF
+                            low  = desc1.AdapterLuid.LowPart  & 0xFFFFFFFF
+                            luid_str = f"luid_0x{high:08x}_0x{low:08x}"
+                            dev_id   = f"0x{desc1.DeviceId:04X}"
+                            vram_gb  = desc1.DedicatedVideoMemory / (1024 ** 3)
+                            result[luid_str] = (dev_id, vram_gb, name)
+                else:
+                    # IDXGIAdapter vtable: 8=GetDesc
+                    get_desc = _method(adapter, 8, ctypes.c_long,
+                                       [c_void_p, POINTER(_DXGI_ADAPTER_DESC)])
+                    desc = _DXGI_ADAPTER_DESC()
+                    if get_desc(adapter, byref(desc)) == 0:
+                        name = (desc.Description or "").strip()
+                        if name and not any(v in name.lower() for v in _VIRTUAL_NAMES):
+                            high = desc.AdapterLuid.HighPart & 0xFFFFFFFF
+                            low  = desc.AdapterLuid.LowPart  & 0xFFFFFFFF
+                            luid_str = f"luid_0x{high:08x}_0x{low:08x}"
+                            dev_id   = f"0x{desc.DeviceId:04X}"
+                            vram_gb  = desc.DedicatedVideoMemory / (1024 ** 3)
+                            result[luid_str] = (dev_id, vram_gb, name)
                 adapter_release(adapter)
             except Exception:
                 pass
@@ -1781,28 +1985,24 @@ class _AdlxGpuSampler:
                 kernel32.FreeLibrary(ctypes.c_void_p(handle))
 
 
-def get_wmi_gpu_list() -> List[Tuple[str, bool, float, str]]:
+def get_wmi_gpu_list(
+    dxgi_map: Optional[Dict[str, Tuple[str, float, str]]] = None,
+) -> List[Tuple[str, bool, float, str]]:
     """
     Returns (name, is_igpu, vram_gb, pnp_device_id) for all real GPUs via WMI.
     Sorted: dGPUs first (desc VRAM), then iGPUs.
 
-    iGPU detection rules
-    --------------------
-    Intel: primary signal is dedicated VRAM from DXGI (matched via PCI DEV id):
-           >= 2 GB dedicated VRAM = discrete Arc.  iGPUs only carve out
-           ~128 MB dedicated memory, every Arc dGPU ships with >= 4 GB, and the
-           VRAM check keeps working for model numbers that postdate this code.
-           The _ARC_DMODEL name list remains as fallback when DXGI is
-           unavailable.  This classifies "Intel(R) Arc(TM) Graphics"
-           (Arrow Lake / Meteor Lake integrated) as iGPU.
-    AMD:   traditional integrated markers (Radeon(TM) Graphics, Vega) without RX.
+    Uses DXGI ``DedicatedVideoMemory`` (matched by PCI DEV id) for both Intel
+    and AMD iGPU classification and handles COM signed-32-bit overflow on
+    ``Win32_VideoController.AdapterRAM``.
     """
     result: List[Tuple[str, bool, float, str]] = []
     if not WMI_AVAILABLE:
         return result
     # Dedicated VRAM per PCI device id (lower-case hex, no 0x) from DXGI.
+    adapters = get_dxgi_adapter_map() if dxgi_map is None else dxgi_map
     dxgi_vram_by_dev: Dict[str, float] = {}
-    for _devid, _vram, _ in get_dxgi_adapter_map().values():
+    for _devid, _vram, _ in adapters.values():
         _key = _devid.lower().replace("0x", "")
         dxgi_vram_by_dev[_key] = max(dxgi_vram_by_dev.get(_key, 0.0), _vram)
     com_initialized = False
@@ -1818,48 +2018,17 @@ def get_wmi_gpu_list() -> List[Tuple[str, bool, float, str]]:
                 pnp_id = str(c.PNPDeviceID or '').strip()
                 if not name or any(v in name.lower() for v in _VIRTUAL_NAMES):
                     continue
-                nl = name.lower()
-                pnp_lower = pnp_id.lower()
+                vendor_id, dev_id = _extract_pci_vendor_dev(pnp_id)
+                dev_key = dev_id.lower().replace("0x", "")
+                ded_vram = dxgi_vram_by_dev.get(dev_key, 0.0) if dev_key else 0.0
+                is_igpu = _classify_windows_igpu(name, vendor_id, dev_id, ded_vram)
 
-                # AMD iGPU detection via PNPDeviceID VEN/DEV
-                # AMD integrated GPUs have VEN_1002 + specific DEV IDs
-                # Ryzen 5800X3D has NO iGPU — any AMD GPU without known dGPU DEV is NOT an iGPU
-                is_amd = 'amd' in nl or 'advanced micro devices' in nl
-                is_igpu = False
-                if is_amd:
-                    # Check for discrete AMD GPU DEV IDs — if present, NOT an iGPU
-                    amd_dgpu_devs = ('1001', '1002', '1003', '1004', '1005', '1006',  # RX 5000/6000
-                                     '164c', '164d',  # discrete Radeon models
-                                     '17fd', '17fe', '17df', '17e3',  # RX 7000 series
-                                     '742f', '743f', '7430', '7431',  # RX 9000 series
-                                     '67df', '67d0', '67d1', '67d8',  # RX 6000M
-                                     '67e0', '67e1', '67e8', '67ef')  # RX 6000M
-                    dev_match = re.search(r'dev_([0-9a-f]{4})', pnp_lower)
-                    if dev_match:
-                        dev_id = dev_match.group(1)
-                        if dev_id not in amd_dgpu_devs:
-                            # Could be iGPU — check against known AMD iGPU DEV IDs
-                            amd_igpu_devs = ('15d8', '15d9', '164e', '164f', '1681', '1682',
-                                             '1636', '1637', '1638', '1639', '163c', '163d')
-                            is_igpu = dev_id in amd_igpu_devs
-                        # else: known dGPU DEV → not iGPU
-                    # else: no DEV in PNPID → not an iGPU (fallback: assume dGPU or virtual)
-                else:
-                    is_intel_dgpu = False
-                    if 'intel' in nl:
-                        dev_match = re.search(r'dev_([0-9a-f]{4})', pnp_lower)
-                        ded_vram = dxgi_vram_by_dev.get(dev_match.group(1), 0.0) if dev_match else 0.0
-                        # >= 2 GB dedicated VRAM = discrete Arc (model-number
-                        # list only as fallback when DXGI gave no data).
-                        is_intel_dgpu = ded_vram >= 2.0 or any(m in nl for m in _ARC_DMODEL)
-                    is_igpu = (
-                        ('intel' in nl and not is_intel_dgpu) or
-                        # AMD iGPU: integrated Radeon (Vega/RDNA-integrated, no RX prefix)
-                        ('amd' in nl and ('radeon(tm) graphics' in nl or 'vega' in nl) and 'rx ' not in nl)
-                    )
-
-                vram = float(c.AdapterRAM or 0) / (1024 ** 3)
-                result.append((name, is_igpu, vram, pnp_id))
+                raw_ram = int(c.AdapterRAM or 0)
+                if raw_ram < 0:
+                    # pywin32 exposes uint32 AdapterRAM (>= 2 GiB) as signed int32
+                    raw_ram &= 0xFFFFFFFF
+                vram = ded_vram if ded_vram >= 0.5 else (raw_ram / (1024 ** 3))
+                result.append((name, is_igpu, float(vram), pnp_id))
             except Exception:
                 pass   # skip problematic WMI rows without aborting the loop
     except Exception:
@@ -1898,7 +2067,8 @@ def _nvml_tcc_gpus() -> List[Tuple[str, float, str]]:
                 raw = pynvml.nvmlDeviceGetName(handle)              # type: ignore
                 name = raw.decode() if isinstance(raw, bytes) else str(raw)
                 vram = pynvml.nvmlDeviceGetMemoryInfo(handle).total / (1024 ** 3)  # type: ignore
-                result.append((name or "NVIDIA GPU", float(math.ceil(vram)), f"nvml:{i}"))
+                rounded = _round_vram_gb(vram) or 8.0
+                result.append((name or "NVIDIA GPU", rounded, f"nvml:{i}"))
             except Exception:
                 continue
     except Exception as exc:
@@ -1910,29 +2080,98 @@ def _windows_detect_dgpus() -> Tuple[List[Tuple[str, float, str]], bool]:
     """Single source of truth for the Windows dGPU list.
 
     Returns ``(dgpus, has_igpu)`` where each dGPU is ``(name, vram_gb,
-    dev_key)``; ``dev_key`` is either a PCI device id ("0x1E02", bound to a
+    dev_key)``; ``dev_key`` is either a PCI device id ("0x7550", bound to a
     perf-counter LUID at runtime) or "nvml:<index>" for TCC-mode NVIDIA GPUs.
     Used by BOTH the tile builder (_analyze_hardware) and the monitor thread
     (_init_windows) so the tiles and the metrics stream always agree.
+
+    VRAM resolution priority per adapter:
+      1. Authoritative DXGI ``DedicatedVideoMemory`` matched by PCI DeviceId
+         (or normalized adapter name fallback) — avoids Intel/AMD iGPU shared
+         memory values written to Registry ``qwMemorySize`` (e.g. 27 GB).
+      2. Device-ID / name-matched Registry ``qwMemorySize`` / ``MemorySize``
+         (already filtered to exclude virtual adapters and iGPUs).
+      3. Filtered positional Registry fallback / unsigned WMI ``AdapterRAM`` / 8 GB.
     """
-    reg_vrams = get_registry_gpu_vrams()
-    wmi_gpus  = get_wmi_gpu_list()
-    dgpu_wmi  = [(n, v, p) for n, ig, v, p in wmi_gpus if not ig]
-    has_igpu  = any(ig for _, ig, _, _ in wmi_gpus)
+    dxgi_map = get_dxgi_adapter_map()
+    reg_entries = _read_registry_gpu_vram_entries()
+    reg_vrams_fallback = sorted((v for _, _, v in reg_entries), reverse=True)
 
+    dxgi_by_dev: Dict[str, List[float]] = {}
+    dxgi_by_name: Dict[str, List[float]] = {}
+    for _devid, _vram, _dname in dxgi_map.values():
+        if _vram < 0.5:
+            continue
+        dk = _devid.upper()
+        nk = _norm_gpu_name(_dname)
+        if dk:
+            dxgi_by_dev.setdefault(dk, []).append(float(_vram))
+        if nk:
+            dxgi_by_name.setdefault(nk, []).append(float(_vram))
+    for vals in dxgi_by_dev.values():
+        vals.sort(reverse=True)
+    for vals in dxgi_by_name.values():
+        vals.sort(reverse=True)
+
+    reg_by_dev: Dict[str, List[float]] = {}
+    reg_by_name: Dict[str, List[float]] = {}
+    for r_dev, r_desc, r_vram in reg_entries:
+        if r_dev:
+            reg_by_dev.setdefault(r_dev.upper(), []).append(r_vram)
+        nk = _norm_gpu_name(r_desc)
+        if nk:
+            reg_by_name.setdefault(nk, []).append(r_vram)
+    for vals in reg_by_dev.values():
+        vals.sort(reverse=True)
+    for vals in reg_by_name.values():
+        vals.sort(reverse=True)
+
+    def _resolve_vram(name: str, dev_id: str, wmi_vram: float) -> float:
+        dk = dev_id.upper()
+        nk = _norm_gpu_name(name)
+        if dk and dxgi_by_dev.get(dk):
+            return _round_vram_gb(dxgi_by_dev[dk].pop(0))
+        if nk and dxgi_by_name.get(nk):
+            return _round_vram_gb(dxgi_by_name[nk].pop(0))
+        if dk and reg_by_dev.get(dk):
+            return reg_by_dev[dk].pop(0)
+        if nk and reg_by_name.get(nk):
+            return reg_by_name[nk].pop(0)
+        if reg_vrams_fallback:
+            return reg_vrams_fallback.pop(0)
+        rounded_wmi = _round_vram_gb(wmi_vram)
+        return rounded_wmi if rounded_wmi >= 1.0 else 8.0
+
+    wmi_gpus = get_wmi_gpu_list(dxgi_map=dxgi_map)
     dgpus: List[Tuple[str, float, str]] = []
-    for i, (name, wv, pnp_id) in enumerate(dgpu_wmi):
-        vram = reg_vrams[i] if i < len(reg_vrams) else (math.ceil(wv) if wv >= 1.0 else 8.0)
-        dev_id = ""
-        dev_match = re.search(r'DEV_([0-9A-Fa-f]{4})', pnp_id)
-        if dev_match:
-            dev_id = "0x" + dev_match.group(1).upper()
-        dgpus.append((name, float(vram), dev_id))
+    if wmi_gpus:
+        dgpu_wmi = [(n, v, p) for n, ig, v, p in wmi_gpus if not ig]
+        has_igpu = any(ig for _, ig, _, _ in wmi_gpus)
+        for name, wv, pnp_id in dgpu_wmi:
+            _, dev_id = _extract_pci_vendor_dev(pnp_id)
+            vram = _resolve_vram(name, dev_id, wv)
+            dgpus.append((name, float(vram), dev_id))
+    else:
+        # WMI unavailable or empty: fall back directly to DXGI hardware adapters
+        has_igpu = False
+        for _devid, _vram, _dname in dxgi_map.values():
+            if not _dname or any(v in _dname.lower() for v in _VIRTUAL_NAMES):
+                continue
+            is_ig = _classify_windows_igpu(_dname, None, _devid, _vram)
+            if is_ig:
+                has_igpu = True
+                continue
+            vram = _resolve_vram(_dname, _devid, _vram)
+            dgpus.append((_dname, float(vram), _devid.upper()))
 
+    # Deterministic descending VRAM ordering (matches RustyTrace's integrated view)
+    dgpus.sort(key=lambda g: -g[1])
     dgpus.extend(_nvml_tcc_gpus())
 
-    if not dgpus:
-        dgpus = [("GPU", reg_vrams[0], "")]
+    # Only add a placeholder GPU tile if neither discrete nor integrated GPUs exist.
+    if not dgpus and not has_igpu:
+        fallback = get_registry_gpu_vrams()[0]
+        dgpus = [("GPU", fallback, "")]
     return dgpus, has_igpu
 
 
@@ -2125,8 +2364,14 @@ def build_drive_info() -> List[Tuple[str, str]]:
             except Exception:
                 pass
 
+        def _drive_sort_key(k: str) -> Tuple[int, int, str]:
+            m = re.fullmatch(r"PhysicalDrive(\d+)", k)
+            if m:
+                return (0, int(m.group(1)), k)
+            return (1, 0, k)
+
         next_data_letter = ord('D')
-        for key in sorted(io.keys()):
+        for key in sorted(io.keys(), key=_drive_sort_key):
             if platform.system() == 'Linux':
                 if _linux_is_partition_key(key):
                     continue
@@ -2249,13 +2494,15 @@ class _SensorPoller:
 
     def __init__(self, name: str, interval: float, poll: Callable[[], Any],
                  setup: Optional[Callable[[], None]] = None,
-                 teardown: Optional[Callable[[], None]] = None) -> None:
+                 teardown: Optional[Callable[[], None]] = None,
+                 paused_event: Optional[threading.Event] = None) -> None:
         self.name = name
         self._interval = interval
         self._poll = poll
         self._setup = setup
         self._teardown = teardown
         self._stop_event = threading.Event()
+        self._paused_event = paused_event
         self._lock = threading.Lock()
         self._value: Any = None
         self._stamp = 0.0
@@ -2282,6 +2529,10 @@ class _SensorPoller:
                 self._setup()
             next_tick = time.monotonic()
             while not self._stop_event.is_set():
+                if self._paused_event is not None and self._paused_event.is_set():
+                    self._stop_event.wait(0.15)
+                    next_tick = time.monotonic()
+                    continue
                 started = time.monotonic()
                 try:
                     value = self._poll()
@@ -2339,6 +2590,7 @@ class HardwareMonitorThread(QThread):
                  dgpu_info: Optional[List[Tuple[str, float, str]]] = None) -> None:
         super().__init__(parent)
         self._running         = False
+        self._paused_event    = threading.Event()
         self._latest:      Optional[SystemMetrics] = None
         self._latest_lock = threading.Lock()
         # Diagnostics: consecutive loop failures / empty GPU samples.  Logged
@@ -2485,8 +2737,17 @@ class HardwareMonitorThread(QThread):
         if NVML_AVAILABLE:
             try:
                 records: List[dict] = []
+                tcc_model = getattr(pynvml, "NVML_DRIVER_WDM", 1)
                 for nvml_index in range(pynvml.nvmlDeviceGetCount()):  # type: ignore
                     handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_index)  # type: ignore
+                    is_tcc = False
+                    if hasattr(pynvml, "nvmlDeviceGetCurrentDriverModel"):
+                        with contextlib.suppress(Exception):
+                            is_tcc = (
+                                pynvml.nvmlDeviceGetCurrentDriverModel(handle) == tcc_model  # type: ignore
+                            )
+                    if is_tcc:
+                        continue
                     raw_name = pynvml.nvmlDeviceGetName(handle)  # type: ignore
                     nvml_name = (raw_name.decode(errors="replace")
                                  if isinstance(raw_name, bytes) else str(raw_name))
@@ -2528,14 +2789,22 @@ class HardwareMonitorThread(QThread):
         self._luid_device_map = get_dxgi_adapter_map()
         self._last_dxgi_refresh = time.monotonic()
         self._vram_cache: Dict[str, float] = {}     # luid → dedicated usage (GB)
-        _igpu_name_markers = ('hd graphics', 'uhd graphics', 'iris',
-                              'intel(r) graphics', 'arc(tm) graphics',
-                              'radeon graphics', 'radeon(tm) graphics')
-        self._igpu_luid = next(
-            (luid for luid, (_devid, _vram, name) in self._luid_device_map.items()
-             if any(m in name.lower() for m in _igpu_name_markers)),
+        self._igpu_luid = self._find_igpu_luid(self._luid_device_map)
+
+    @staticmethod
+    def _find_igpu_luid(adapter_map: Dict[str, Tuple[str, float, str]]) -> Optional[str]:
+        return next(
+            (luid for luid, (devid, vram, name) in adapter_map.items()
+             if _classify_windows_igpu(name, None, devid, vram)),
             None,
         )
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume telemetry + background sensor pollers (e.g. while hidden in tray)."""
+        if paused:
+            self._paused_event.set()
+        else:
+            self._paused_event.clear()
 
     def _log_loop_error(self, prefix: str, exc: Exception) -> None:
         """Log monitor-loop failures visibly, but throttled.
@@ -2592,6 +2861,10 @@ class HardwareMonitorThread(QThread):
         self._last_t      = time.monotonic()
 
         while self._running:
+            if self._paused_event.is_set():
+                time.sleep(0.12)
+                self._last_t = time.monotonic()
+                continue
             try:
                 now = time.monotonic()
                 dt  = max(now - self._last_t, 0.001)
@@ -2631,7 +2904,10 @@ class HardwareMonitorThread(QThread):
                         self._cpu_power_watts = None
 
                 # ── GPU (Linux-specific) ───────────────────────────────────
-                fdinfo = self._linux_fdinfo.sample() if self._linux_fdinfo is not None else {}
+                fdinfo = (
+                    self._linux_fdinfo.sample(now=now)
+                    if self._linux_fdinfo is not None else {}
+                )
                 gpus: List[GPUMetrics] = []
                 for name, vram_total, dev_id in self._dgpu_info:
                     gpu_util  = 0.0
@@ -2797,6 +3073,10 @@ class HardwareMonitorThread(QThread):
         next_tick = time.monotonic()
 
         while self._running:
+            if self._paused_event.is_set():
+                time.sleep(0.12)
+                next_tick = time.monotonic()
+                continue
             loop_started = time.monotonic()
             try:
                 now = loop_started
@@ -2878,16 +3158,22 @@ class HardwareMonitorThread(QThread):
 
                     # ── Step 2: apply the native PDH VRAM cache ────────────────
                     for luid, used in self._vram_cache.items():
+                        if luid == self._igpu_luid:
+                            continue
                         ld = luid_data.setdefault(luid, {'3d': 0.0, 'compute': 0.0,
                                                          'c0': 0.0, 'c1': 0.0, 'codec': 0.0, 'used': 0.0})
                         ld['used'] = max(ld['used'], used)
 
                     # ── Step 3: aggregate engine utilization ───────────────────
+                    # Match Windows Task Manager & RustyTrace: split strictly on
+                    # 'engtype_' (so a LUID containing hex '3d' never misroutes
+                    # Compute/Copy/Codec rows!), sum across PIDs sharing one
+                    # (luid, eng_idx) capped at 100%, then take max per bucket.
                     _eng_max: Dict[tuple, tuple] = {}
                     for _e in _engine_rows:
                         try:
                             _en   = _e[0]
-                            _util = _e[1]
+                            _util = min(float(_e[1]), 100.0)
                             if _util <= 0:
                                 continue
                             _lm = _LUID_RE.search(_en)
@@ -2901,19 +3187,20 @@ class HardwareMonitorThread(QThread):
                                 continue
                             _em = _ENG_RE.search(_en)
                             _ei = int(_em.group(1)) if _em else 0
-                            if any(x in _en for x in ('3d', 'graphics_1')):
+                            _eng_type = _en.split("engtype_", 1)[1] if "engtype_" in _en else ""
+                            if _eng_type.startswith("3d") or _eng_type == "graphics_1":
                                 _et = '3d'
-                            elif any(x in _en for x in ('compute', 'cuda')):
+                            elif 'compute' in _eng_type or 'cuda' in _eng_type:
                                 _et = 'compute'
-                            elif 'copy' in _en:
+                            elif 'copy' in _eng_type:
                                 _et = 'copy'
-                            elif any(x in _en for x in ('codec', 'decode', 'encode')):
+                            elif any(x in _eng_type for x in ('codec', 'decode', 'encode')):
                                 _et = 'codec'
                             else:
                                 continue
                             _key = (_cl, _ei)
                             _prev = _eng_max.get(_key, (0.0, _et))[0]
-                            _eng_max[_key] = (max(_util, _prev), _et)
+                            _eng_max[_key] = (min(_prev + _util, 100.0), _et)
                         except Exception:
                             pass
 
@@ -2930,9 +3217,9 @@ class HardwareMonitorThread(QThread):
                         if _cl3 not in luid_data:
                             continue
                         if _et3 == '3d':
-                            luid_data[_cl3]['3d'] = min(luid_data[_cl3]['3d'] + _eu3, 100.0)
+                            luid_data[_cl3]['3d'] = max(luid_data[_cl3]['3d'], _eu3)
                         elif _et3 == 'compute':
-                            luid_data[_cl3]['compute'] = min(luid_data[_cl3]['compute'] + _eu3, 100.0)
+                            luid_data[_cl3]['compute'] = max(luid_data[_cl3]['compute'], _eu3)
                         elif _et3 == 'copy':
                             _co = _copy_order.get(_cl3, [])
                             if _co and _ei3 == _co[0]:
@@ -2957,6 +3244,9 @@ class HardwareMonitorThread(QThread):
                     self._last_dxgi_refresh = now
                     refreshed = get_dxgi_adapter_map()
                     if refreshed:
+                        refreshed_igpu = self._find_igpu_luid(refreshed)
+                        if refreshed_igpu is not None:
+                            self._igpu_luid = refreshed_igpu
                         self._luid_device_map.update(refreshed)
 
                 luid_to_device_id: Dict[str, str] = {
@@ -3097,23 +3387,27 @@ class HardwareMonitorThread(QThread):
 
     # ── Windows background sensors ─────────────────────────────────────────
     def _start_windows_pollers(self) -> None:
-        pollers = [_SensorPoller("disk", 0.1, self._poll_disk, setup=self._setup_disk)]
+        pe = self._paused_event
+        pollers = [_SensorPoller("disk", 0.1, self._poll_disk, setup=self._setup_disk, paused_event=pe)]
         if self._has_amd_gpu:
             pollers.append(_SensorPoller(
                 "adlx", 0.25, self._poll_adlx,
-                setup=self._setup_adlx, teardown=lambda: self._close_sampler("_adlx")))
+                setup=self._setup_adlx, teardown=lambda: self._close_sampler("_adlx"),
+                paused_event=pe))
         if self._nvml_wddm_handles:
-            pollers.append(_SensorPoller("nvml", 0.25, self._poll_nvml_wddm))
+            pollers.append(_SensorPoller("nvml", 0.25, self._poll_nvml_wddm, paused_event=pe))
         if self._nvml_win_handles:
-            pollers.append(_SensorPoller("nvml_tcc", 1.0 / 15.0, self._poll_nvml_tcc))
+            pollers.append(_SensorPoller("nvml_tcc", 1.0 / 15.0, self._poll_nvml_tcc, paused_event=pe))
         pollers.append(_SensorPoller(
             "vram", 0.5, self._poll_vram,
             setup=lambda: setattr(self, "_pdh_memory", _PdhGpuMemorySampler()),
-            teardown=lambda: self._close_sampler("_pdh_memory")))
+            teardown=lambda: self._close_sampler("_pdh_memory"),
+            paused_event=pe))
         pollers.append(_SensorPoller(
             "cpu_power", 0.25, self._poll_cpu_power,
             setup=lambda: setattr(self, "_pdh_energy", _PdhEnergySampler()),
-            teardown=lambda: self._close_sampler("_pdh_energy")))
+            teardown=lambda: self._close_sampler("_pdh_energy"),
+            paused_event=pe))
         self._pollers = {poller.name: poller for poller in pollers}
         for poller in pollers:
             poller.start()
@@ -3280,17 +3574,36 @@ def _fmt_ranges(indices):
     return ",".join(out)
 
 
-def _linux_get_cpu_topology() -> Optional[dict]:
-    """Detect P/E-core topology on Linux via ``/sys/devices/system/cpu``.
+def _parse_linux_cpulist(text: str) -> set:
+    """Parse a Linux sysfs cpulist like ``0-3,8,10-11`` into a set of CPU indices."""
+    out: set = set()
+    for part in (text or "").strip().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            bounds = tok.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo <= hi and hi - lo <= 4096:
+                    out.update(range(lo, hi + 1))
+        elif tok.isdigit():
+            out.add(int(tok))
+    return out
 
-    Uses ``cpu_capacity`` (or ``cpu_efficiency``) exported by the kernel
-    scheduler to distinguish P-cores (higher capacity) from E-cores.
-    Intel Arrow Lake / Meteor Lake hybrid CPUs expose these files; pure
-    P-core or pure E-core designs get ``is_hybrid=False``.
+
+def _linux_get_cpu_topology() -> Optional[dict]:
+    """Detect P/E-core & multi-socket topology on Linux via ``/sys/devices/system/cpu``.
+
+    Supports Intel x86 hybrid PMU masks (``/sys/devices/cpu_core/cpus`` &
+    ``/sys/devices/cpu_atom/cpus``) as well as scheduler ``cpu_capacity`` /
+    ``cpu_efficiency``.  3-tier hybrid CPUs (P + E + LP-E) classify the top tier
+    as P-cores and all lower tiers as E-cores, matching RustyTrace.
     """
     try:
         cpu_base = Path("/sys/devices/system/cpu")
-        cores: Dict[int, List[int]] = {}      # core_id → [logical indices]
+        cores: Dict[Tuple[int, int], List[int]] = {}      # (pkg_id, core_id) → [logical indices]
+        packages: set = set()
 
         for cpu_d in cpu_base.glob("cpu[0-9]*"):
             idx = int(cpu_d.name[3:])
@@ -3298,63 +3611,75 @@ def _linux_get_cpu_topology() -> Optional[dict]:
             if not cid_file.is_file():
                 continue
             cid = int(cid_file.read_text().strip())
-            cores.setdefault(cid, []).append(idx)
+            pkg_file = cpu_d / "topology" / "physical_package_id"
+            pkg = 0
+            if pkg_file.is_file():
+                with contextlib.suppress(Exception):
+                    pkg = int(pkg_file.read_text().strip())
+            packages.add(pkg)
+            cores.setdefault((pkg, cid), []).append(idx)
 
         if not cores:
             return None
 
-        # ── Read per-CPU capacity / efficiency ────────────────────────────
+        for key in cores:
+            cores[key].sort()
+        num_sockets = max(1, len(packages))
+        ordered_keys = sorted(cores, key=lambda k: (cores[k][0], k))
+
+        # ── Read Intel hybrid PMU masks first (standard on Linux x86) ─────
         capacities: Dict[int, int] = {}
-        for cpu_d in cpu_base.glob("cpu[0-9]*"):
-            idx = int(cpu_d.name[3:])
-            for fname in ("cpu_capacity", "cpu_efficiency"):
-                f = cpu_d / fname
-                if f.is_file():
-                    with contextlib.suppress(Exception):
-                        capacities[idx] = int(f.read_text().strip())
-                    break
+        pmu_core = Path("/sys/devices/cpu_core/cpus")
+        pmu_atom = Path("/sys/devices/cpu_atom/cpus")
+        if pmu_core.is_file() and pmu_atom.is_file():
+            with contextlib.suppress(Exception):
+                p_set = _parse_linux_cpulist(pmu_core.read_text())
+                e_set = _parse_linux_cpulist(pmu_atom.read_text())
+                if p_set and e_set:
+                    for ci in p_set:
+                        capacities[ci] = 1024
+                    for ci in e_set:
+                        capacities.setdefault(ci, 512)
+
+        # ── Fallback: per-CPU cpu_capacity / cpu_efficiency ───────────────
+        if not capacities:
+            for cpu_d in cpu_base.glob("cpu[0-9]*"):
+                idx = int(cpu_d.name[3:])
+                for fname in ("cpu_capacity", "cpu_efficiency"):
+                    f = cpu_d / fname
+                    if f.is_file():
+                        with contextlib.suppress(Exception):
+                            capacities[idx] = int(f.read_text().strip())
+                        break
 
         # ── No hybrid info → non-hybrid ───────────────────────────────────
-        if not capacities:
-            total_t = sum(len(v) for v in cores.values())
+        if not capacities or len(set(capacities.values())) < 2:
+            ordered_groups = [cores[k] for k in ordered_keys]
+            total_t = sum(len(v) for v in ordered_groups)
             return {
                 "is_hybrid": False,
-                "p_cores": len(cores), "p_threads": total_t,
-                "e_cores": 0,            "e_threads": 0,
-                "p_logical": list(cores.values()),
+                "num_sockets": num_sockets,
+                "p_cores": len(ordered_groups), "p_threads": total_t,
+                "e_cores": 0,                   "e_threads": 0,
+                "p_logical": ordered_groups,
                 "e_logical": [],
             }
 
-        unique_caps = sorted(set(capacities.values()), reverse=True)
-        if len(unique_caps) < 2:
-            total_t = sum(len(v) for v in cores.values())
-            return {
-                "is_hybrid": False,
-                "p_cores": len(cores), "p_threads": total_t,
-                "e_cores": 0,            "e_threads": 0,
-                "p_logical": list(cores.values()),
-                "e_logical": [],
-            }
-
-        p_cap = unique_caps[0]     # highest  → P-core
-        e_cap = unique_caps[-1]    # lowest   → E-core
-
+        p_cap = max(capacities.values())     # highest tier → P-core; all lower → E-core
         p_logical: List[List[int]] = []
         e_logical: List[int]       = []
 
-        for cid in sorted(cores):
-            threads = cores[cid]
-            rep_cap = capacities.get(threads[0], 0)
+        for key in ordered_keys:
+            threads = cores[key]
+            rep_cap = max(capacities.get(t, 0) for t in threads)
             if rep_cap >= p_cap:
                 p_logical.append(threads)
-            elif rep_cap <= e_cap:
-                e_logical.extend(threads)
             else:
-                # mid-range — treat as P-core
-                p_logical.append(threads)
+                e_logical.extend(threads)
 
         return {
             "is_hybrid": True,
+            "num_sockets": num_sockets,
             "p_cores":   len(p_logical),
             "p_threads": sum(len(t) for t in p_logical),
             "e_cores":   len(set(e_logical)) if e_logical else 0,
@@ -3366,6 +3691,43 @@ def _linux_get_cpu_topology() -> Optional[dict]:
         logger.debug("Linux CPU topology detection: %s", exc)
         return None
 
+
+def _windows_cpu_set_efficiency_map() -> Dict[int, int]:
+    """Query per-logical-CPU ``EfficiencyClass`` via ``GetSystemCpuSetInformation``."""
+    out: Dict[int, int] = {}
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        if not hasattr(kernel32, 'GetSystemCpuSetInformation'):
+            return out
+        needed = ctypes.c_ulong(0)
+        kernel32.GetSystemCpuSetInformation(None, 0, ctypes.byref(needed), None, 0)
+        if needed.value < 24 or needed.value > 4 * 1024 * 1024:
+            return out
+        buf = (ctypes.c_ubyte * needed.value)()
+        if not kernel32.GetSystemCpuSetInformation(buf, needed.value, ctypes.byref(needed), None, 0):
+            return out
+        off = 0
+        total = needed.value
+        while off + 8 <= total:
+            rec_size = int.from_bytes(buf[off: off + 4], 'little')
+            rec_type = int.from_bytes(buf[off + 4: off + 8], 'little')
+            if rec_size < 8 or off + rec_size > total:
+                break
+            if rec_type == 0 and rec_size >= 24:
+                # SYSTEM_CPU_SET_INFORMATION.CpuSet offsets (after 8-byte header):
+                # +8 Id(u32), +12 Group(u16), +14 LogicalProcessorIndex(u8),
+                # +15 CoreIndex(u8), +16 LastLevelCacheIndex(u8), +17 NumaNodeIndex(u8),
+                # +18 EfficiencyClass(u8)
+                grp = int.from_bytes(buf[off + 12: off + 14], 'little')
+                lidx = buf[off + 14]
+                eff = buf[off + 18]
+                out[grp * 64 + lidx] = eff
+            off += rec_size
+    except Exception:
+        pass
+    return out
+
+
 def _get_cpu_topology() -> Optional[dict]:
     current_platform = platform.system()
     if current_platform == "Linux":
@@ -3373,13 +3735,12 @@ def _get_cpu_topology() -> Optional[dict]:
     if current_platform != "Windows":
         return None
     """
-    Reads true P/E core topology via GetLogicalProcessorInformationEx.
-    Returns dict with p_cores, p_threads, e_cores, e_threads, is_hybrid,
-    or None on failure.
-    Higher EfficiencyClass = P-core.
+    Reads true P/E core topology via GetLogicalProcessorInformationEx with
+    GetSystemCpuSetInformation EfficiencyClass cross-check.
+    Higher EfficiencyClass = P-core; 3-tier CPUs (P + E + LP-E) classify all
+    tiers below max_eff as E-cores so no middle-tier cores are dropped.
     """
     try:
-        import ctypes
         kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
         RelationProcessorCore = 0
         buf_size = ctypes.c_ulong(0)
@@ -3409,13 +3770,25 @@ def _get_cpu_topology() -> Optional[dict]:
                         if mask & (1 << b):
                             logical_idx.append(grp * 64 + b)
                     gm_off += 16
-                cores.append((eff, threads, logical_idx))
+                if logical_idx:
+                    logical_idx.sort()
+                    cores.append((eff, threads, logical_idx))
             offset += size
 
         if not cores:
             return None
 
+        cores.sort(key=lambda c: c[2][0])
         eff_classes = sorted(set(c[0] for c in cores))
+        if len(eff_classes) < 2:
+            cs_eff = _windows_cpu_set_efficiency_map()
+            if cs_eff and max(cs_eff.values()) > min(cs_eff.values()):
+                cores = [
+                    (max((cs_eff.get(i, e) for i in idx), default=e), t, idx)
+                    for e, t, idx in cores
+                ]
+                eff_classes = sorted(set(c[0] for c in cores))
+
         if len(eff_classes) < 2:
             total_t = sum(t for _, t, _ in cores)
             return {'is_hybrid': False,
@@ -3425,18 +3798,13 @@ def _get_cpu_topology() -> Optional[dict]:
                     'e_logical': []}
 
         max_eff = max(eff_classes)
-        min_eff = min(eff_classes)
         p_group = [(e, t, idx) for e, t, idx in cores if e == max_eff]
-        e_group = [(e, t, idx) for e, t, idx in cores if e == min_eff]
+        # Keep every lower efficiency tier (E + LP-E on 3-tier hybrid CPUs like Meteor Lake)
+        e_group = [(e, t, idx) for e, t, idx in cores if e < max_eff]
         return {
             'is_hybrid': True,
             'p_cores':   len(p_group), 'p_threads': sum(t for _, t, _ in p_group),
             'e_cores':   len(e_group), 'e_threads': sum(t for _, t, _ in e_group),
-            # Real logical CPU indices.  On Arrow Lake (e.g. Core Ultra 9 285K)
-            # P and E are INTERLEAVED (P=[0,1,10-13,22,23], E=[2-9,14-21]), so the
-            # old "first N = P" assumption mislabelled ~half the bars.
-            # p_logical is a list of per-core groups (a P-core may have 2 HT
-            # siblings); e_logical is flat (E-cores never have HT).
             'p_logical': [idx for _, _, idx in p_group],
             'e_logical': [i for _, _, idx in e_group for i in idx],
         }
@@ -3475,15 +3843,21 @@ class SparklineWidget(QWidget):
     _HARD_MIN_H = 4
 
     def __init__(self, color_hex: str, history_len: int = 90,
-                 min_height: int = 70, parent=None) -> None:
+                 min_height: int = 70, parent=None,
+                 value_formatter: Optional[Callable[[float], str]] = None) -> None:
         super().__init__(parent)
         self.color   = QColor(color_hex)
+        self._protected_color = False
         self.history: deque = deque([0.0] * history_len, maxlen=history_len)
+        self._raw_history: deque = deque([0.0] * history_len, maxlen=history_len)
+        self._value_formatter = value_formatter
+        self._hover_idx: Optional[int] = None
         self._dirty  = False
         self._grid_cache: Optional[Tuple[int, int, QPixmap]] = None  # (w, h, pixmap)
         self._pref_h = dp(min_height)   # preferred height, see sizeHint()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(dp(self._HARD_MIN_H))
+        self.setMouseTracking(True)
 
     def sizeHint(self) -> QSize:                                            # type: ignore
         """Preferred size.  Qt lays the widget out at this height when space
@@ -3491,21 +3865,57 @@ class SparklineWidget(QWidget):
         tight -- instead of overflowing (and clipping) the parent tile."""
         return QSize(dp(120), self._pref_h)
 
-    def set_color(self, color_hex: str) -> None:
+    def set_color(self, color_hex: str, *, protected: bool = False) -> None:
         """Change only the rendering colour; metric history stays intact."""
         color = QColor(color_hex)
-        if color.isValid() and color != self.color:
+        if color.isValid() and (color != self.color or protected != self._protected_color):
             self.color = color
+            self._protected_color = protected
             self.update()
+
+    def set_value_formatter(self, formatter: Optional[Callable[[float], str]]) -> None:
+        self._value_formatter = formatter
 
     def _invalidate_theme(self) -> None:
         self._grid_cache = None
         self.update()
 
-    def add_value(self, value: float) -> None:
+    def add_value(self, value: float, raw_value: Optional[float] = None) -> None:
         self.history.append(value)
+        self._raw_history.append(value if raw_value is None else raw_value)
         # Mark dirty but defer update - parent will batch-call update() once
         self._dirty = True
+
+    def mouseMoveEvent(self, event) -> None:                                # type: ignore
+        n = len(self.history)
+        w = max(self.width(), 1)
+        if n > 0:
+            frac = min(max(event.position().x() / w, 0.0), 1.0)
+            idx = min(n - 1, max(0, round(frac * (n - 1))))
+            if idx != self._hover_idx:
+                self._hover_idx = idx
+                self.update()
+            raw = self._raw_history[idx] if idx < len(self._raw_history) else self.history[idx]
+            age_s = (n - 1 - idx) / 30.0
+            val_txt = (
+                self._value_formatter(raw)
+                if self._value_formatter is not None
+                else f"{raw:.1f}%"
+            )
+            age_txt = "jetzt" if age_s < 0.05 else f"-{age_s:.1f}s"
+            QToolTip.showText(
+                event.globalPosition().toPoint(),
+                f"{val_txt}  ({age_txt})",
+                self,
+            )
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:                                    # type: ignore
+        if self._hover_idx is not None:
+            self._hover_idx = None
+            QToolTip.hideText()
+            self.update()
+        super().leaveEvent(event)
 
     def recent_avg(self, count: int = 30) -> float:
         """Raw, unsmoothed value for the percentage number.
@@ -3571,17 +3981,30 @@ class SparklineWidget(QWidget):
             else:
                 path.lineTo(i * step, y)
 
-        painter.setPen(QPen(self.color, 2))
+        stroke_col = _themed_graph_color(self.color, protected=self._protected_color)
+        painter.setPen(QPen(stroke_col, 2))
         painter.drawPath(path)
 
         fill = QPainterPath(path)
         fill.lineTo(w, h)
         fill.lineTo(0, h)
-        fc = QColor(self.color)
-        fc.setAlpha(35)
+        fc = QColor(stroke_col)
+        fc.setAlpha(42 if _ACTIVE_THEME == "light" else 35)
         painter.setBrush(QBrush(fc))
         painter.setPen(Qt.PenStyle.NoPen)                           # type: ignore
         painter.drawPath(fill)
+
+        if self._hover_idx is not None and 0 <= self._hover_idx < len(self.history):
+            hx = self._hover_idx * step
+            hval = min(max(self.history[self._hover_idx], 0.0), 100.0)
+            hy = h - (hval / 100.0 * h)
+            guide = QColor(stroke_col)
+            guide.setAlpha(150)
+            painter.setPen(QPen(guide, 1, Qt.PenStyle.DashLine))    # type: ignore
+            painter.drawLine(int(round(hx)), 0, int(round(hx)), h)
+            painter.setBrush(QBrush(stroke_col))
+            painter.setPen(Qt.PenStyle.NoPen)                       # type: ignore
+            painter.drawEllipse(int(round(hx)) - 3, int(round(hy)) - 3, 6, 6)
 
 
 # ── CPU-section tile (non-draggable, variant-styled, unchanged from v0.2) ─────
@@ -3834,11 +4257,24 @@ class BaseTile(QFrame):
         reset = QAction("↺  Standardfarbe", menu)
         reset.setEnabled(self._custom_color_hex is not None)
         menu.addAction(reset)
+        menu.addSeparator()
+        rowbreak = QAction(
+            "↵  Zeilenumbruch entfernen" if self._rowbreak_active
+            else "↵  Neue Zeile vor Kachel",
+            menu,
+        )
+        menu.addAction(rowbreak)
+        hide_act = QAction("×  Kachel ausblenden", menu)
+        menu.addAction(hide_act)
         selected = menu.exec(event.globalPos())
         if selected is choose:
             self._choose_custom_color()
         elif selected is reset:
             self.color_reset_requested.emit(self.tile_id)
+        elif selected is rowbreak:
+            self.rowbreak_requested.emit(self.tile_id)
+        elif selected is hide_act:
+            self.remove_requested.emit(self.tile_id)
         event.accept()
 
     # ── Edit mode ──────────────────────────────────────────────────────────────
@@ -3933,9 +4369,13 @@ class BaseTile(QFrame):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class MetricTile(BaseTile):
-    def __init__(self, tile_id: str, title: str, color_hex: str, parent=None) -> None:
-        self._title     = title
-        self._color_hex = color_hex
+    def __init__(self, tile_id: str, title: str, color_hex: str, parent=None,
+                 initial_text: str = "0%",
+                 value_formatter: Optional[Callable[[float], str]] = None) -> None:
+        self._title        = title
+        self._color_hex    = color_hex
+        self._initial_text = initial_text
+        self._value_formatter = value_formatter
         super().__init__(tile_id, color_hex, parent)
 
     def _build_content(self) -> None:
@@ -3947,14 +4387,14 @@ class MetricTile(BaseTile):
         self._title_lbl = QLabel(self._title)
         self._title_lbl.setStyleSheet(
             f"color: {self._color_hex}; font-size: {font_size(13)}; font-weight: bold;")
-        self._val_lbl = QLabel("0%")
+        self._val_lbl = QLabel(self._initial_text)
         self._val_lbl.setStyleSheet(f"color: #888; font-size: {font_size(14)};")
         hdr.addWidget(self._title_lbl)
         hdr.addStretch()
         hdr.addWidget(self._val_lbl)
         outer.addLayout(hdr)
 
-        self._graph = SparklineWidget(self._color_hex)
+        self._graph = SparklineWidget(self._color_hex, value_formatter=self._value_formatter)
         outer.addWidget(self._graph)
 
     def _apply_accent_colors(self) -> None:
@@ -3964,12 +4404,11 @@ class MetricTile(BaseTile):
             f"color: {self._color_hex}; font-size: {font_size(13)}; font-weight: bold;",
             self._accent_protection(),
         )
-        self._graph.set_color(self._color_hex)
+        self._graph.set_color(self._color_hex, protected=self._custom_color_hex is not None)
 
-    def update_val(self, value: float, suffix: Optional[str] = None) -> None:
-        self._graph.add_value(value)
-        # Use a ~1 s moving average for the number so it stops jittering on
-        # bursty workloads; the sparkline graph still reacts instantly.
+    def update_val(self, value: float, suffix: Optional[str] = None,
+                   raw_value: Optional[float] = None) -> None:
+        self._graph.add_value(value, raw_value=raw_value)
         self._val_lbl.setText(suffix if suffix else f"{int(self._graph.recent_avg())}%")
 
     def batch_update(self) -> None:
@@ -4008,7 +4447,10 @@ class PowerTile(BaseTile):
         header.addWidget(self._value_lbl)
         outer.addLayout(header)
 
-        self._graph = SparklineWidget(self._color_hex)
+        self._graph = SparklineWidget(
+            self._color_hex,
+            value_formatter=lambda w: f"{w:.0f} W" if w >= 100 else f"{w:.1f} W",
+        )
         outer.addWidget(self._graph)
 
     def _apply_accent_colors(self) -> None:
@@ -4023,7 +4465,7 @@ class PowerTile(BaseTile):
             f"color: {self._color_hex}; font-size: {font_size(14)}; font-weight: bold;",
             self._accent_protection(),
         )
-        self._graph.set_color(self._color_hex)
+        self._graph.set_color(self._color_hex, protected=self._custom_color_hex is not None)
 
     def update_power(self, watts: Optional[float]) -> None:
         if watts is None or not math.isfinite(watts) or watts < 0:
@@ -4038,7 +4480,7 @@ class PowerTile(BaseTile):
             # Very slow release keeps the graph scale stable while still
             # recovering after a temporary over-power spike.
             self._peak_watts = max(self._baseline, self._peak_watts * 0.9995)
-        self._graph.add_value(min(value / self._peak_watts * 100.0, 100.0))
+        self._graph.add_value(min(value / self._peak_watts * 100.0, 100.0), raw_value=value)
         self._value_lbl.setText(f"{value:.0f} W" if value >= 100 else f"{value:.1f} W")
         self._scale_lbl.setText(f"Skala {self._peak_watts:.0f} W")
 
@@ -4093,7 +4535,7 @@ class DriveTile(BaseTile):
         self._r_lbl.setStyleSheet(
             f"color: {DRIVE_R_COLOR}; font-size: {font_size(12)}; font-weight: bold;")
         _set_responsive_label_width(self._r_lbl, 12)
-        self._r_graph = SparklineWidget(DRIVE_R_COLOR, min_height=24)
+        self._r_graph = SparklineWidget(DRIVE_R_COLOR, min_height=24, value_formatter=lambda v: f"R {_fmt_mbps(v)}")
         self._r_val   = QLabel("0 MB/s")
         self._r_val.setStyleSheet(f"color: {DRIVE_R_COLOR}; font-size: {font_size(12)};")
         _set_responsive_label_width(self._r_val, 72)
@@ -4110,7 +4552,7 @@ class DriveTile(BaseTile):
         self._w_lbl.setStyleSheet(
             f"color: {DRIVE_W_COLOR}; font-size: {font_size(12)}; font-weight: bold;")
         _set_responsive_label_width(self._w_lbl, 12)
-        self._w_graph = SparklineWidget(DRIVE_W_COLOR, min_height=24)
+        self._w_graph = SparklineWidget(DRIVE_W_COLOR, min_height=24, value_formatter=lambda v: f"W {_fmt_mbps(v)}")
         self._w_val   = QLabel("0 MB/s")
         self._w_val.setStyleSheet(f"color: {DRIVE_W_COLOR}; font-size: {font_size(12)};")
         _set_responsive_label_width(self._w_val, 72)
@@ -4139,8 +4581,8 @@ class DriveTile(BaseTile):
             _set_themed_style(
                 label, f"color: {color}; font-size: {font_size(12)};{weight}",
                 self._accent_protection())
-        self._r_graph.set_color(read_color)
-        self._w_graph.set_color(write_color)
+        self._r_graph.set_color(read_color, protected=self._custom_color_hex is not None)
+        self._w_graph.set_color(write_color, protected=self._custom_color_hex is not None)
 
     def update_drive(self, read_mbps: float, write_mbps: float) -> None:
         # Auto-scale: peak grows immediately with headroom, then decays slowly.
@@ -4153,8 +4595,8 @@ class DriveTile(BaseTile):
         r_pct = read_mbps  / self._peak * 100.0
         w_pct = write_mbps / self._peak * 100.0
 
-        self._r_graph.add_value(r_pct)
-        self._w_graph.add_value(w_pct)
+        self._r_graph.add_value(r_pct, raw_value=read_mbps)
+        self._w_graph.add_value(w_pct, raw_value=write_mbps)
         self._r_val.setText(_fmt_mbps(read_mbps))
         self._w_val.setText(_fmt_mbps(write_mbps))
         self._peak_lbl.setText(f"↑{_fmt_mbps(self._peak)}")
@@ -4260,8 +4702,8 @@ class GPUCopyTile(BaseTile):
             _set_themed_style(
                 label, f"color: {color}; font-size: {font_size(12)};{weight}",
                 self._accent_protection())
-        self._c0_graph.set_color(color0)
-        self._c1_graph.set_color(color1)
+        self._c0_graph.set_color(color0, protected=self._custom_color_hex is not None)
+        self._c1_graph.set_color(color1, protected=self._custom_color_hex is not None)
 
     def update_copy(self, copy0: float, copy1: float) -> None:
         self._c0_graph.add_value(copy0)
@@ -4338,11 +4780,10 @@ class GPUCodecTile(BaseTile):
                 f"color: {self._color_hex}; font-size: {font_size(size)};{weight}",
                 self._accent_protection(),
             )
-        self._codec_graph.set_color(self._color_hex)
+        self._codec_graph.set_color(self._color_hex, protected=self._custom_color_hex is not None)
 
     def update_codec(self, codec: float) -> None:
         self._codec_graph.add_value(codec)
-        self._codec_val.setText(f"{int(self._codec_graph.recent_avg())}%")
         self._codec_val.setText(f"{int(codec)}%")
 
     def batch_update(self) -> None:
@@ -4434,8 +4875,8 @@ class GPU3DComputeTile(BaseTile):
             _set_themed_style(
                 label, f"color: {color}; font-size: {font_size(12)};{weight}",
                 self._accent_protection())
-        self._d3_graph.set_color(color_3d)
-        self._cm_graph.set_color(color_compute)
+        self._d3_graph.set_color(color_3d, protected=self._custom_color_hex is not None)
+        self._cm_graph.set_color(color_compute, protected=self._custom_color_hex is not None)
 
     def update_3d_compute(self, gpu_3d: float, compute: float) -> None:
         self._d3_graph.add_value(gpu_3d)
@@ -4502,8 +4943,6 @@ class RowDropZone(QWidget):
                           Qt.PenStyle.DashLine))      # type: ignore
             p.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 4, 4)
             p.setPen(QColor(_theme_color("drop_text")))
-        p.setPen(QColor("#444444") if self._hover
-                 else QColor(_theme_color("drop_text")))
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "+")                # type: ignore
 
 
@@ -5354,6 +5793,24 @@ class TileGrid(QWidget):
         except Exception as exc:
             logger.warning("Config save failed: %s", exc)
 
+    def reset_all_colors(self) -> None:
+        """Clear all per-tile custom colours and persist the change."""
+        for tile in self._tiles.values():
+            if tile.custom_color is not None:
+                tile.set_custom_color(None)
+        self._tile_colors = {}
+        try:
+            data = _load_config_file()
+            data['tile_colors'] = {}
+            _save_config_file(data)
+        except Exception as exc:
+            logger.warning("Reset tile colors save failed: %s", exc)
+
+    def has_custom_colors(self) -> bool:
+        return bool(self._tile_colors) or any(
+            t.custom_color is not None for t in self._tiles.values()
+        )
+
     def reset_layout(self, default_order: List[str]) -> None:
         """Restore exactly the tile state used by a config-free launch."""
         self._tile_order = [
@@ -5406,18 +5863,57 @@ class AddTilesDialog(QDialog):
         if not hidden:
             layout.addWidget(QLabel("All tiles are already visible."))
         else:
-            lbl = QLabel("Select tiles to restore:")
+            top_row = QHBoxLayout()
+            lbl = QLabel(f"Select tiles to restore ({len(hidden)}):")
             _set_themed_style(
                 lbl, "color: #888; font-size: 11px; font-weight: bold;")
-            layout.addWidget(lbl)
+            top_row.addWidget(lbl)
+            top_row.addStretch()
+            btn_all = QPushButton("Alle")
+            btn_none = QPushButton("Keine")
+            for b in (btn_all, btn_none):
+                b.setCursor(Qt.CursorShape.PointingHandCursor)  # type: ignore
+                _set_themed_style(
+                    b,
+                    "QPushButton { background: #1e1e2e; color: #aaa; border: 1px solid #333; "
+                    "border-radius: 3px; padding: 2px 8px; font-size: 11px; }"
+                    "QPushButton:hover { background: #2e2e3e; color: #fff; }",
+                )
+            btn_all.clicked.connect(lambda: [cb.setChecked(True) for cb in self._checks.values()])
+            btn_none.clicked.connect(lambda: [cb.setChecked(False) for cb in self._checks.values()])
+            top_row.addWidget(btn_all)
+            top_row.addWidget(btn_none)
+            layout.addLayout(top_row)
             layout.addSpacing(4)
+
+            list_host = QWidget()
+            list_layout = QVBoxLayout(list_host)
+            list_layout.setContentsMargins(0, 0, 4, 0)
+            list_layout.setSpacing(2)
             for tid, name in hidden:
                 cb = QCheckBox(name)
-                layout.addWidget(cb)
+                list_layout.addWidget(cb)
                 self._checks[tid] = cb
+            list_layout.addStretch()
+            if len(hidden) > 10:
+                sc = QScrollArea()
+                sc.setWidgetResizable(True)
+                sc.setFrameShape(QFrame.Shape.NoFrame)  # type: ignore
+                sc.setMaximumHeight(dp(260))
+                sc.setWidget(list_host)
+                layout.addWidget(sc)
+            else:
+                layout.addWidget(list_host)
 
         layout.addSpacing(8)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)  # type: ignore
+        ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None and hidden:
+            def _sync_ok() -> None:
+                ok_btn.setEnabled(any(cb.isChecked() for cb in self._checks.values()))
+            for cb in self._checks.values():
+                cb.toggled.connect(lambda _c: _sync_ok())
+            _sync_ok()
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -5440,12 +5936,15 @@ class OptionsDialog(QDialog):
         autostart_enabled: bool,
         autostart_mode: str,
         *,
+        autostart_delay_secs: int = 0,
+        has_custom_colors: bool = False,
         tray_available: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
+        self._reset_colors = False
         self.setWindowTitle("Optionen")
-        self.setMinimumWidth(dp(380))
+        self.setMinimumWidth(dp(400))
         _set_themed_style(self, """
             QDialog   { background: #0e0e18; color: white; }
             QLabel    { color: #ccc; background: transparent; }
@@ -5454,12 +5953,12 @@ class OptionsDialog(QDialog):
             QCheckBox::indicator:checked  { background: #00ff88; border-radius: 2px; }
             QCheckBox::indicator:unchecked{ background: #222; border: 1px solid #444;
                                             border-radius: 2px; }
-            QComboBox {
+            QComboBox, QSpinBox {
                 background: #1e1e2e; color: #ccc;
                 border: 1px solid #333; border-radius: 4px;
                 padding: 4px 8px;
             }
-            QComboBox:disabled { color: #555; border-color: #222; }
+            QComboBox:disabled, QSpinBox:disabled { color: #555; border-color: #222; }
             QComboBox QAbstractItemView {
                 background: #1e1e2e; color: #ccc;
                 selection-background-color: #2e2e3e;
@@ -5521,6 +6020,22 @@ class OptionsDialog(QDialog):
         mode_row.addWidget(self._combo_mode, 1)
         layout.addLayout(mode_row)
 
+        delay_row = QHBoxLayout()
+        delay_row.setContentsMargins(20, 0, 0, 0)
+        delay_row.setSpacing(8)
+        delay_lbl = QLabel("Startverzögerung:")
+        _set_themed_style(delay_lbl, "color: #aaa; font-size: 12px;")
+        self._spin_delay = QSpinBox()
+        self._spin_delay.setRange(0, _MAX_AUTOSTART_DELAY_SECS)
+        self._spin_delay.setSuffix(" s")
+        self._spin_delay.setValue(_normalise_autostart_delay(autostart_delay_secs))
+        self._spin_delay.setToolTip(
+            "Wartet N Sekunden nach dem Anmelden vor dem Start (--delay).")
+        delay_row.addWidget(delay_lbl)
+        delay_row.addWidget(self._spin_delay)
+        delay_row.addStretch(1)
+        layout.addLayout(delay_row)
+
         self._mode_hint = QLabel()
         self._mode_hint.setWordWrap(True)
         _set_themed_style(
@@ -5529,10 +6044,28 @@ class OptionsDialog(QDialog):
         )
         layout.addWidget(self._mode_hint)
 
+        if has_custom_colors:
+            layout.addSpacing(4)
+            self._btn_reset_colors = QPushButton("↺  Alle benutzerdefinierten Kachelfarben zurücksetzen")
+            _set_themed_style(
+                self._btn_reset_colors,
+                "QPushButton { background: #1e1e2e; color: #ccc; border: 1px solid #333; "
+                "border-radius: 4px; padding: 4px 10px; font-size: 11px; }"
+                "QPushButton:hover { background: #2e2e3e; color: #fff; }"
+                "QPushButton:disabled { color: #555; border-color: #222; }",
+            )
+            def _mark_reset() -> None:
+                self._reset_colors = True
+                self._btn_reset_colors.setEnabled(False)
+                self._btn_reset_colors.setText("✓  Kachelfarben werden beim Speichern zurückgesetzt")
+            self._btn_reset_colors.clicked.connect(_mark_reset)
+            layout.addWidget(self._btn_reset_colors)
+
         self._cb_autostart.toggled.connect(self._update_controls)
         self._cb_tray.toggled.connect(self._update_controls)
         self._cb_close_tray.toggled.connect(self._update_controls)
         self._combo_mode.currentIndexChanged.connect(self._update_controls)
+        self._spin_delay.valueChanged.connect(self._update_controls)
         self._update_controls()
 
         layout.addSpacing(8)
@@ -5546,22 +6079,25 @@ class OptionsDialog(QDialog):
         autostart_on = self._cb_autostart.isChecked()
         tray_on = self._cb_tray.isChecked() or self._cb_close_tray.isChecked()
         self._combo_mode.setEnabled(autostart_on)
+        self._spin_delay.setEnabled(autostart_on)
         mode = str(self._combo_mode.currentData() or "normal")
+        delay_s = int(self._spin_delay.value())
+        delay_note = f" Wartet {delay_s} s nach dem Anmelden." if (autostart_on and delay_s > 0) else ""
         if not autostart_on:
             self._mode_hint.setText(
                 "System Tricorder startet nicht automatisch beim Anmelden.")
         elif mode == "maximized":
-            self._mode_hint.setText("Startet automatisch als maximiertes Fenster.")
+            self._mode_hint.setText(f"Startet automatisch als maximiertes Fenster.{delay_note}")
         elif mode == "minimized" and tray_on:
             self._mode_hint.setText(
-                "Startet direkt im System-Tray, ohne das Fenster anzuzeigen.")
+                f"Startet direkt im System-Tray, ohne das Fenster anzuzeigen.{delay_note}")
         elif mode == "minimized":
             self._mode_hint.setText(
                 "Startet minimiert in der Taskleiste. Aktiviere eine Tray-Option "
-                "oben, um direkt im System-Tray zu starten.")
+                f"oben, um direkt im System-Tray zu starten.{delay_note}")
         else:
             self._mode_hint.setText(
-                "Startet automatisch mit der zuletzt gespeicherten Fensterposition.")
+                f"Startet automatisch mit der zuletzt gespeicherten Fensterposition.{delay_note}")
 
     def values(self) -> Tuple[bool, bool, bool, str]:
         return (
@@ -5570,6 +6106,12 @@ class OptionsDialog(QDialog):
             self._cb_autostart.isChecked(),
             _normalise_autostart_mode(self._combo_mode.currentData()),
         )
+
+    def delay_secs(self) -> int:
+        return _normalise_autostart_delay(self._spin_delay.value())
+
+    def reset_colors_requested(self) -> bool:
+        return bool(self._reset_colors)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -5621,17 +6163,25 @@ class CollapsibleSection(QWidget):
 
         self._hdr_w.mousePressEvent = lambda _e: self._toggle()     # type: ignore
 
-    def _toggle(self) -> None:
-        self._collapsed = not self._collapsed
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
+        target = bool(collapsed)
+        if target == self._collapsed:
+            return
+        self._collapsed = target
         self._content.setVisible(not self._collapsed)
         self._arrow.setText("▶" if self._collapsed else "▼")
-        # Limit/release our own height so the parent layout reclaims the freed space.
-        # Without this, the stretch-factor keeps allocating space even when content is hidden.
         if self._collapsed:
             self.setMaximumHeight(self._hdr_w.sizeHint().height() + 8)
         else:
-            self.setMaximumHeight(16_777_215)   # Qt QWIDGETSIZE_MAX — no limit
-        self.collapsed_changed.emit()
+            self.setMaximumHeight(16_777_215)
+        if emit:
+            self.collapsed_changed.emit()
+
+    def _toggle(self) -> None:
+        self.set_collapsed(not self._collapsed, emit=True)
 
     def resizeEvent(self, event) -> None:                                    # type: ignore
         super().resizeEvent(event)
@@ -6534,7 +7084,7 @@ def _toolbar_btn(text: str, checkable: bool = False) -> QPushButton:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# MAIN DASHBOARD  v2.7.9
+# MAIN DASHBOARD  v2.8.0
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class TricorderDashboard(QMainWindow):
@@ -6548,6 +7098,10 @@ class TricorderDashboard(QMainWindow):
         self._close_to_tray = sanitised_cfg['close_to_tray']
         self._autostart_enabled = sanitised_cfg['autostart']
         self._autostart_mode = sanitised_cfg['autostart_mode']
+        self._autostart_delay_secs = _normalise_autostart_delay(
+            initial_cfg.get('autostart_delay_secs', 0))
+        self._global_collapsed = initial_cfg.get('global_collapsed') is True
+        self._cpu_collapsed = initial_cfg.get('cpu_collapsed') is True
 
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
@@ -6656,19 +7210,25 @@ class TricorderDashboard(QMainWindow):
         self.e_logical: List[int]        = []
 
         topo = _get_cpu_topology()
-        if topo and not self.is_amd:
-            self.is_hybrid = topo['is_hybrid']
-            self.p_cores   = topo['p_cores']
-            self.e_cores   = topo['e_cores']
-            self.p_threads = topo['p_threads']
-            self.e_threads = topo['e_threads']
+        topo_sockets = 1
+        if topo:
+            topo_sockets = max(1, int(topo.get('num_sockets', 1) or 1))
             self.p_logical = topo.get('p_logical', [])
-            self.e_logical = topo.get('e_logical', [])
+            if not self.is_amd:
+                self.is_hybrid = topo['is_hybrid']
+                self.p_cores   = topo['p_cores']
+                self.e_cores   = topo['e_cores']
+                self.p_threads = topo['p_threads']
+                self.e_threads = topo['e_threads']
+                self.e_logical = topo.get('e_logical', [])
 
         if not self.is_hybrid:
-            self.has_ht = (self.c_logical == 2 * self.c_physical)
+            self.has_ht = (
+                self.c_logical == 2 * self.c_physical
+                or any(len(g) > 1 for g in self.p_logical)
+            )
 
-        self.num_sockets = 1
+        self.num_sockets = topo_sockets
         com_initialized = False
         wmi = None
         m = None
@@ -6691,14 +7251,22 @@ class TricorderDashboard(QMainWindow):
                 ):
                     smt = int(m.SMBIOSMemoryType or 0)
                     spd = int(m.Speed or 0)
-                    if smt in (34, 35):
+                    if smt == 34:
                         self.ram_type = "DDR5"
+                    elif smt == 35:
+                        self.ram_type = "LPDDR5"
                     elif smt == 26:
                         self.ram_type = "DDR4"
+                    elif smt in (29, 30):
+                        self.ram_type = "LPDDR4"
+                    elif smt == 24:
+                        self.ram_type = "DDR3"
                     elif spd >= 4800:
                         self.ram_type = "DDR5"
-                    elif spd > 0:
+                    elif spd >= 1600:
                         self.ram_type = "DDR4"
+                    elif spd > 0:
+                        self.ram_type = "DDR3"
                     break
             except Exception:
                 pass
@@ -6866,9 +7434,10 @@ class TricorderDashboard(QMainWindow):
         sock_txt  = f"  ·  {self.num_sockets}× Socket" if self.num_sockets > 1 else ""
         cpu_hint  = f"{self.c_physical}C / {self.c_logical}T{sock_txt}"
         if self.is_hybrid:
-            cpu_hint += f"  ·  {self.p_cores}P + {self.e_cores}E"
+            p_ht_tag = " (HT)" if self.p_threads > self.p_cores else ""
+            cpu_hint += f"  ·  {self.p_cores}P{p_ht_tag} + {self.e_cores}E"
         elif self.has_ht:
-            cpu_hint += "  ·  HT"
+            cpu_hint += "  ·  SMT" if self.is_amd else "  ·  HT"
         self._info_lbl = QLabel(cpu_hint)
         self._info_lbl.setStyleSheet(
             f"font-size: {font_size(11)}; color: #444; background: transparent; padding-top: {dp(12)}px;")
@@ -7009,14 +7578,39 @@ class TricorderDashboard(QMainWindow):
         content_layout.addWidget(cpu_section, 1)
 
         # Sections collapsing/expanding changes the content's natural height —
-        # re-fit the window so no scrollbar appears.
-        global_section.collapsed_changed.connect(self._schedule_content_refit)
-        cpu_section.collapsed_changed.connect(self._schedule_content_refit)
+        # re-fit the window so no scrollbar appears and persist collapse states.
+        self._global_section = global_section
+        self._cpu_section = cpu_section
+        global_section.set_collapsed(self._global_collapsed, emit=False)
+        cpu_section.set_collapsed(self._cpu_collapsed, emit=False)
+        global_section.collapsed_changed.connect(self._on_section_collapsed_changed)
+        cpu_section.collapsed_changed.connect(self._on_section_collapsed_changed)
         # Tile grid structural changes (add/remove/move/cols/reset) all funnel
         # through TileGrid._relayout, which emits layout_changed.
-        self._tile_grid.layout_changed.connect(self._schedule_content_refit)
+        self._tile_grid.layout_changed.connect(self._on_tile_layout_changed)
 
         self._default_tile_order = default_order
+
+    def _on_section_collapsed_changed(self) -> None:
+        self._global_collapsed = self._global_section.is_collapsed()
+        self._cpu_collapsed = self._cpu_section.is_collapsed()
+        try:
+            data = _load_config_file()
+            data['global_collapsed'] = self._global_collapsed
+            data['cpu_collapsed'] = self._cpu_collapsed
+            _save_config_file(data)
+        except Exception as exc:
+            logger.debug("Section collapse save failed: %s", exc)
+        self._schedule_content_refit()
+
+    def _on_tile_layout_changed(self) -> None:
+        self._update_add_btn_label()
+        self._schedule_content_refit()
+
+    def _update_add_btn_label(self) -> None:
+        if hasattr(self, '_btn_add') and hasattr(self, '_tile_grid'):
+            n = len(self._tile_grid.hidden_tiles())
+            self._btn_add.setText(f"＋  Add Tile ({n})" if n else "＋  Add Tile")
 
     # ── Tile registry ──────────────────────────────────────────────────────────
 
@@ -7040,7 +7634,10 @@ class TricorderDashboard(QMainWindow):
 
         # ── Row 1: CPU + RAM ──────────────────────────────────────────────────
         reg("cpu_total", MetricTile("cpu_total", "CPU Gesamt",          "#00d4ff"), "CPU Gesamt")
-        reg("ram",       MetricTile("ram",       f"{self.ram_type} RAM","#ff007f"), f"{self.ram_type} RAM")
+        reg("ram",       MetricTile("ram",       f"{self.ram_type} RAM","#ff007f",
+                                    initial_text="0.0/0.0 GB",
+                                    value_formatter=lambda gb: f"{gb:.1f} GB"),
+            f"{self.ram_type} RAM")
         if self.current_platform in ("Windows", "Linux"):
             reg("cpu_power", PowerTile("cpu_power", "CPU · Leistungsaufnahme",
                                         "#ffcc00", 250.0),
@@ -7048,7 +7645,7 @@ class TricorderDashboard(QMainWindow):
 
         # ── Row 2: GPU engines ────────────────────────────────────────────────
         row()
-        for gi, (gname, _, _) in enumerate(self.detected_gpus):
+        for gi, (gname, gvram, _) in enumerate(self.detected_gpus):
             pal = GPU_PALETTES[gi % len(GPU_PALETTES)]
             sn  = short_gpu_name(gname)
             reg(f"gpu_{gi}_total",
@@ -7064,7 +7661,9 @@ class TricorderDashboard(QMainWindow):
                 GPUCodecTile(f"gpu_{gi}_codec", sn, pal),
                 f"{sn} · Video Codec")
             reg(f"gpu_{gi}_vram",
-                MetricTile(f"gpu_{gi}_vram", f"{sn} · VRAM", pal[3]),
+                MetricTile(f"gpu_{gi}_vram", f"{sn} · VRAM", pal[3],
+                           initial_text=f"0.0/{gvram:.0f} GB" if gvram else "0.0/0 GB",
+                           value_formatter=lambda gb: f"{gb:.1f} GB"),
                 f"{sn} · VRAM")
             reg(f"gpu_{gi}_power",
                 PowerTile(f"gpu_{gi}_power", f"{sn} · Leistungsaufnahme",
@@ -7247,6 +7846,7 @@ class TricorderDashboard(QMainWindow):
         self._btn_plus.setVisible(active)
         self._cols_lbl.setVisible(active)
         self._btn_reset.setVisible(active)
+        self._update_add_btn_label()
         self._update_cols_label()
         self._update_header_responsiveness(self.width())
 
@@ -7281,6 +7881,8 @@ class TricorderDashboard(QMainWindow):
             self._close_to_tray,
             self._autostart_enabled,
             self._autostart_mode,
+            autostart_delay_secs=self._autostart_delay_secs,
+            has_custom_colors=self._tile_grid.has_custom_colors(),
             tray_available=_system_tray_available(),
             parent=parent,
         )
@@ -7291,14 +7893,17 @@ class TricorderDashboard(QMainWindow):
                 autostart_enabled,
                 autostart_mode,
             ) = dlg.values()
-            self._apply_app_options(
+            delay_secs = dlg.delay_secs()
+            if self._apply_app_options(
                 minimize_to_tray=minimize_to_tray,
                 close_to_tray=close_to_tray,
                 autostart_enabled=autostart_enabled,
                 autostart_mode=autostart_mode,
+                autostart_delay_secs=delay_secs,
                 sync_os_autostart=True,
                 show_errors=True,
-            )
+            ) and dlg.reset_colors_requested():
+                self._tile_grid.reset_all_colors()
 
     def _apply_app_options(
         self,
@@ -7307,13 +7912,19 @@ class TricorderDashboard(QMainWindow):
         close_to_tray: bool = False,
         autostart_enabled: bool,
         autostart_mode: str,
+        autostart_delay_secs: Optional[int] = None,
         sync_os_autostart: bool = True,
         show_errors: bool = False,
     ) -> bool:
         mode = _normalise_autostart_mode(autostart_mode)
+        delay_s = (
+            self._autostart_delay_secs
+            if autostart_delay_secs is None
+            else _normalise_autostart_delay(autostart_delay_secs)
+        )
         if sync_os_autostart:
             try:
-                _set_os_autostart(autostart_enabled, mode)
+                _set_os_autostart(autostart_enabled, mode, delay_secs=delay_s)
             except Exception as exc:
                 logger.warning("Autostart configuration failed: %s", exc)
                 if show_errors:
@@ -7328,12 +7939,17 @@ class TricorderDashboard(QMainWindow):
         self._close_to_tray = bool(close_to_tray)
         self._autostart_enabled = bool(autostart_enabled)
         self._autostart_mode = mode
+        self._autostart_delay_secs = delay_s
         try:
             data = _load_config_file()
             data['minimize_to_tray'] = self._minimize_to_tray
             data['close_to_tray'] = self._close_to_tray
             data['autostart'] = self._autostart_enabled
             data['autostart_mode'] = self._autostart_mode
+            if delay_s > 0:
+                data['autostart_delay_secs'] = delay_s
+            else:
+                data.pop('autostart_delay_secs', None)
             _save_config_file(data)
         except Exception as exc:
             logger.warning("Options save failed: %s", exc)
@@ -7405,6 +8021,8 @@ class TricorderDashboard(QMainWindow):
                 state & Qt.WindowState.WindowMaximized)            # type: ignore[operator]
             self._save_window_placement()
         self._in_tray = True
+        if hasattr(self, "hw_thread") and self.hw_thread is not None:
+            self.hw_thread.set_paused(True)
         app = QApplication.instance()
         if app is not None and self._previous_quit_on_last_window is None:
             self._previous_quit_on_last_window = app.quitOnLastWindowClosed()
@@ -7415,6 +8033,8 @@ class TricorderDashboard(QMainWindow):
 
     def _restore_from_tray(self) -> None:
         self._in_tray = False
+        if hasattr(self, "hw_thread") and self.hw_thread is not None:
+            self.hw_thread.set_paused(False)
         self.setWindowState(
             self.windowState() & ~Qt.WindowState.WindowMinimized)  # type: ignore[operator]
         if self._pre_tray_fullscreen:
@@ -7512,14 +8132,21 @@ class TricorderDashboard(QMainWindow):
         parent.addSpacing(2)
 
         col_groups: List[List[QWidget]] = []
-        for ci in range(n_phys):
-            t_phys = ci * 2
-            t_smt  = ci * 2 + 1
+        # Use true kernel sibling groups (handles non-adjacent IDs like 0,8; 1,9 on Linux/AMD)
+        pair_groups = (
+            self.p_logical
+            if self.p_logical and sum(len(g) for g in self.p_logical) == self.c_logical
+            else [[ci * 2, ci * 2 + 1] for ci in range(n_phys)]
+        )
+        for ci, grp in enumerate(pair_groups):
             w_phys = MasterMetricBox(f"Core {ci}", PHYS_COLOR, variant='standard')
-            w_smt  = MasterMetricBox(f"Core {ci}", SMT_COLOR,  variant=variant)
-            self.thread_widgets[t_phys] = w_phys
-            self.thread_widgets[t_smt]  = w_smt
-            col_groups.append([w_phys, w_smt])
+            self.thread_widgets[grp[0]] = w_phys
+            col: List[QWidget] = [w_phys]
+            for sib in grp[1:]:
+                w_smt = MasterMetricBox(f"Core {ci}", SMT_COLOR, variant=variant)
+                self.thread_widgets[sib] = w_smt
+                col.append(w_smt)
+            col_groups.append(col)
         parent.addWidget(ResponsiveCoreGrid(col_groups, min_col_w=100), 1)
 
     def _build_simple_cores(self, parent: QVBoxLayout) -> None:
@@ -7559,7 +8186,8 @@ class TricorderDashboard(QMainWindow):
             w.update_val(m.cpu_total_percent)
         w = _t("ram")
         if w:
-            w.update_val(m.ram_percent, f"{m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB")
+            w.update_val(m.ram_percent, f"{m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB",
+                         raw_value=m.ram_used_gb)
         w = _t("cpu_power")
         if w:
             w.update_power(m.cpu_power_watts)
@@ -7584,8 +8212,11 @@ class TricorderDashboard(QMainWindow):
             vp = (gm.gpu_vram_used_gb / gm.gpu_vram_total_gb * 100) if gm.gpu_vram_total_gb else 0
             w_vram = _t(f"gpu_{i}_vram")
             if w_vram:
-                w_vram.update_val(vp,
-                    f"{gm.gpu_vram_used_gb:.1f}/{gm.gpu_vram_total_gb:.0f} GB")
+                w_vram.update_val(
+                    vp,
+                    f"{gm.gpu_vram_used_gb:.1f}/{gm.gpu_vram_total_gb:.0f} GB",
+                    raw_value=gm.gpu_vram_used_gb,
+                )
             w_power = _t(f"gpu_{i}_power")
             if w_power:
                 w_power.update_power(gm.gpu_power_watts)
@@ -7820,6 +8451,21 @@ class TricorderDashboard(QMainWindow):
             if geometry.isEmpty() or not self.restoreGeometry(geometry):
                 return False, 'normal'
 
+            # Guard against off-screen window restore after disconnecting a secondary monitor.
+            screens = QApplication.screens()
+            if screens:
+                fg = self.frameGeometry()
+                if not any(scr.availableGeometry().intersects(fg) for scr in screens):
+                    primary = QApplication.primaryScreen() or screens[0]
+                    avail = primary.availableGeometry()
+                    new_w = min(max(self.width(), self.minimumWidth()), avail.width())
+                    new_h = min(max(self.height(), self.minimumHeight()), avail.height())
+                    self.resize(new_w, new_h)
+                    self.move(
+                        avail.left() + max(0, (avail.width() - new_w) // 2),
+                        avail.top() + max(0, (avail.height() - new_h) // 2),
+                    )
+
             self._restored_window_geometry = True
             placement = str(win_cfg.get('placement', 'normal'))
             if placement not in ('normal', 'maximized', 'fullscreen'):
@@ -7948,8 +8594,37 @@ class TricorderDashboard(QMainWindow):
 
 # ═══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
+    _cli_args = sys.argv[1:]
+    if "--install-autostart" in _cli_args:
+        _cli_mode = _parse_startup_mode_arg(_cli_args) or "normal"
+        if _cli_mode == "tray":
+            _cli_mode = "minimized"
+        _cli_delay = _parse_startup_delay_arg(_cli_args)
+        _set_os_autostart(True, _cli_mode, delay_secs=_cli_delay)
+        _cfg_data = _load_config_file()
+        _cfg_data['autostart'] = True
+        _cfg_data['autostart_mode'] = _normalise_autostart_mode(_cli_mode)
+        if _cli_delay > 0:
+            _cfg_data['autostart_delay_secs'] = _cli_delay
+        else:
+            _cfg_data.pop('autostart_delay_secs', None)
+        _save_config_file(_cfg_data)
+        print(f"Enabled per-user login autostart (mode={_cli_mode}, delay={_cli_delay}s).")
+        sys.exit(0)
+    if "--uninstall-autostart" in _cli_args:
+        _set_os_autostart(False)
+        _cfg_data = _load_config_file()
+        _cfg_data['autostart'] = False
+        _save_config_file(_cfg_data)
+        print("Removed System Tricorder login autostart entry.")
+        sys.exit(0)
+
     _self_test = "--self-test" in sys.argv
-    _startup_mode = None if _self_test else _parse_startup_mode_arg(sys.argv[1:])
+    _startup_mode = None if _self_test else _parse_startup_mode_arg(_cli_args)
+    _startup_delay = 0 if _self_test else _parse_startup_delay_arg(_cli_args)
+    if _startup_delay > 0:
+        logger.info("Delaying startup by %ds (--delay)", _startup_delay)
+        time.sleep(_startup_delay)
     if _self_test:
         # Frozen-artifact CI smoke test: no display server or user interaction,
         # and never overwrite the developer's real layout/geometry file.
